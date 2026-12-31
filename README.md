@@ -203,7 +203,7 @@ project's guardrails. `templates/foreman.config.md` documents every key with its
 `.claude/improve-next.config.md` is read when `foreman.config.md` doesn't exist.
 
 Main keys: `backlog_path`, `id_prefix` (row ids, default `IB`), `rules_glob`, `gate`, `extra_gates`,
-`post_merge_check`, `merge_tool`, `required_ci`, `review_bots`, `reviewers` (+ `reviewer_timeout_seconds`,
+`regression_test`, `post_merge_check`, `merge_tool`, `required_ci`, `review_bots`, `reviewers` (+ `reviewer_timeout_seconds`,
 `reviewer_stall_seconds`, `reviewer_max_diff_kb`), `dev_url`, `dev_restart`, `e2e`, `browser_lib`,
 `pre_browser_check`, `worktree_env_files`, `worktree_install`, `stale_check`, `gate_slots`, `parallel_*`,
 `spec_review_rounds`, `spec_phase_timeout`,
@@ -294,6 +294,7 @@ instead of polling `gh` by hand. It only reads GitHub. Its last line is JSON
 | `scripts/pr-wait.py <pr> <sha> [--interval 60] [--max-minutes N] [--once]` | read-only wait for required CI checks and configured review bots on `<sha>` (exit 0 `ready`, 2 `usage`, 3 `ci-failed`, 4 `head-moved`, 5 `waiting`, 6 `conflict`, 7 `closed`, 8 `ceiling`, 9 `query-failed`) |
 | `scripts/review.sh [--spec <spec path>] <base> <log>` | the reviewer chain; `--spec` reviews a batch spec (exit 0 landed, 1 exhausted, 2 hard error, 143 terminated) |
 | `scripts/gate-lock.sh [--name L] <owner> -- <cmd>` | run a gate holding one of `gate_slots` slots shared by every worktree of the repo (`~/.claude/gate-locks/<repo>`); stale slots (holder dead 90+ min) are reclaimed; exits with the command's code |
+| `scripts/red-on-base.py <base>` | prove a bug fix's (`fix` PR) regression test passes at HEAD and fails on the merge base with `<base>`, using `regression_test` from the main checkout's config (exit 0 reproduced, 1 no-test/fails-on-head/passes-on-base, 2 usage/dirty/not-a-repo, 3 inconclusive); no hook enforces it in this version |
 | `scripts/wt-setup.sh <worktree>` / `--check <dir>` | copy env files, install, stale-install check; `--check` with no `stale_check` configured fails |
 | `scripts/backlog.py ready <repo> [--tag x] [--no-high] [--done ids] [--limit n] [--json]` | the picker: print the eligible `ready` row ids in file order (exit 0), exit 1 when none is eligible, 2 on a usage or file error; rows that wait print to stderr with the reason (see **Row dependencies**) |
 | `scripts/bk.py <repo> [--dry-run] <reports...>` | fold worker JSON reports into the backlog and rules files (also how `/foreman seed` adds rows to an empty table); a `new_rows` entry must be a 6-cell row with a valid risk and status (since 0.6.0 this applies to worker reports too); writes nothing on any mismatch |
