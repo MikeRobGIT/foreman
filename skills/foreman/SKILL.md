@@ -396,6 +396,10 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
      SHA is verified.
   2. **Audit the diff** (`git diff --name-status` of the fetched head against its merge base): non-empty,
      only owned files plus what the report lists (tests, `parallel_shared_files`), no unexplained deletion.
+     For every `fix` PR (the PR title's type is `fix`; never for feature or behaviour-preserving PRs), re-run
+     `python3 $FOREMAN/red-on-base.py <base>` on the verified head (in the batch's worktree at `<verified sha>`;
+     no hook enforces it in this version). Exit 1 is a W4.4 finding sent back to the worker; exit 3 must be noted
+     as unproven (and why) in the PR body.
      For a spec-phase batch, also check these:
      - The spec file, up to its `## Deviations after release` heading, is byte-identical to the released SHA's
        copy. This prints nothing when it is:
@@ -542,7 +546,10 @@ You run steps 2-8 on your batch in your own worktree, with these overrides:
   a push needs: commit every file the gate changed and list it in your report, then push in its own call, after the
   gate and the commit; don't edit files while a gate runs. A red that appears only under load: re-run that file alone, then the whole
   gate, which must end green in one run. A red your first fix didn't clear: find its root cause (`superpowers:systematic-debugging`
-  if available) before a second fix.
+  if available) before a second fix. For bug-fix rows only (the PR title's type is `fix`; never for feature or
+  behaviour-preserving rows): after the gate and commit, before pushing, run
+  `python3 $FOREMAN/red-on-base.py origin/main` (no hook enforces it in this version). Exit 0: quote the proving
+  test in the PR body. Exit 1: fix the test, don't push. Exit 3: say in the PR body that it is unproven and why.
 - Step 8: push follow-up commits; never amend or force-push once the PR is open. Update your branch (merge
   `origin/main` into it, do not rebase) only when it conflicts or the orchestrator asks, then re-run the gate.
 - Step 10: do not edit the backlog, the rules files or generated files. Report RULE NOTES (quote the exact
@@ -740,6 +747,7 @@ Read `.claude/foreman.config.md`, or the legacy `.claude/improve-next.config.md`
 | `rules_glob` | the mistake-registry rules to read (step 3) + codify into (step 10) | `.claude/rules/*.md` |
 | `gate` | local pre-PR gate command | required — if absent, run the repo's obvious check (`pnpm check` / `npm test` / `make check`) and say which you chose |
 | `extra_gates` | conditional extra gates (`{when, run}`) | none |
+| `regression_test` | `{run, format, paths, overlay, timeout}` for `scripts/red-on-base.py` on bug-fix (`fix`) PRs (`format`: `jest-json` \| `junit`; `paths`: comma-separated gitignore-style globs; `overlay`: optional comma-separated support-file globs overlaid on base; `timeout`: minutes per side, default 15); read from the main checkout | none (`red-on-base.py` exits 3, inconclusive) |
 | `merge_tool` | `graphite` \| `git` \| `auto` | `auto`: use `gt` if on PATH, else `git`+`gh` |
 | `review_bots` | the PR bots step 7 must wait for | discover from `gh pr view <n> --comments` after CI is green (weaker "all" guarantee — say so) |
 | `required_ci` | CI checks that must be green | all required checks reported by `gh pr checks <n>` |
@@ -812,7 +820,9 @@ Read `.claude/foreman.config.md`, or the legacy `.claude/improve-next.config.md`
 - Run any `{{extra_gates}}` whose `when` condition matches the diff.
 
 ### 5. Draft PR (sibling branch off main — NOT stacked)
-- Merge-tool "create branch + commit" with `"type(scope): <message>"` → "submit as draft". Record the PR number.
+- Merge-tool "create branch + commit" with `"type(scope): <message>"`.
+- **Bug-fix rows only** (the PR title's type is `fix`; never run for feature or behaviour-preserving rows): after the commit and before pushing, run `python3 $FOREMAN/red-on-base.py <base>` from the checkout's top level (no hook enforces it in this version). Exit 0: quote the proving test in the PR body. Exit 1: fix the test (re-run step 4 and amend the commit), don't push. Exit 3: say in the PR body that it is unproven and why.
+- Merge-tool "submit as draft". Record the PR number.
 
 ### 6. Request review — independent local reviewers
 - Invoke `superpowers:requesting-code-review` if available (a Claude `general-purpose` subagent reviewer); without it, dispatch that subagent yourself with the diff, the row's `acceptance` and the Critical/Important/Minor labels the merge gates read.

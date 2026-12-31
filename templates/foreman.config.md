@@ -14,6 +14,12 @@ gate: npm test                  # local pre-PR gate; must pass before the PR [re
 extra_gates:                    # extra gates that run only when the diff matches `when` [none]
   # - when: diff touches db/**
   #   run: npm run db:test
+# regression_test:              # prove a bug fix's test fails on the base commit (`scripts/red-on-base.py`; no hook enforces it) [none]
+#   run: pnpm --filter web exec vitest run --reporter=json --outputFile={out} {files}
+#   format: jest-json           # jest-json | junit
+#   paths: "**/*.test.ts, **/*.test.tsx"   # comma-separated gitignore-style globs
+#   overlay: "**/*.snap"        # optional extra support-file globs overlaid on base (never passed in {files})
+#   timeout: 15                 # minutes per side
 post_merge_check: npm test      # whole-tree check on main after every merge; must not be change-scoped [= gate]
 merge_tool: git                 # graphite | git | auto (gt when on PATH) [auto]
 required_ci: []                 # CI check names that must be green on the head SHA [all checks `gh pr checks` reports]
