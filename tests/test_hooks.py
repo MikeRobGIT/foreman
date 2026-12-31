@@ -2461,6 +2461,21 @@ class ScriptAllowTest(ScriptAllowBase):
                     ready + ' extra'):
             self.assertFalse(self.allowed(bad), bad)
 
+    def test_pr_wait_is_allowed_in_its_exact_shape_only(self):
+        base = f'python3 {SCRIPTS}/pr-wait.py 42 abc1234'
+        for tail in ('', ' --once', ' --interval 30', ' --max-minutes 25',
+                     ' --interval 60 --max-minutes 90 --once'):
+            self.assertTrue(self.allowed(base + tail), tail)
+            self.assertTrue(self.allowed(base + tail, agent='a1'), tail)   # read-only, so workers may too
+        self.assertTrue(self.allowed(f'cd {self.wt} && {base} --once'))
+        for bad in (f'python3 {SCRIPTS}/pr-wait.py', f'python3 {SCRIPTS}/pr-wait.py 42',
+                    f'python3 {SCRIPTS}/pr-wait.py 0 abc1234', f'python3 {SCRIPTS}/pr-wait.py foo abc1234',
+                    f'python3 {SCRIPTS}/pr-wait.py 42 notasha', f'python3 {SCRIPTS}/pr-wait.py 42 abc',
+                    base + ' --bogus', base + ' --interval', base + ' --interval 0', base + ' --interval -5',
+                    base + ' --interval $(id)', base + ' --max-minutes', base + ' --max-minutes 0',
+                    base + ' extra', base + '; ls', f'bash {SCRIPTS}/pr-wait.py 42 abc1234'):
+            self.assertFalse(self.allowed(bad), bad)
+
     def test_one_paren_wrap_with_cd_and_review_spec(self):
         self.assertTrue(self.allowed(f'(cd {self.wt} && {SCRIPTS}/review.sh --spec docs/s.md origin/main /tmp/r.log)'))
         self.assertTrue(self.allowed(f'cd {self.wt} && {SCRIPTS}/review.sh origin/main /tmp/r.log'))

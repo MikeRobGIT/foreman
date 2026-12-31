@@ -14,7 +14,7 @@ git() { /usr/bin/git -c user.name=t -c user.email=t@example.com "$@"; }
 
 echo "## syntax"
 for f in "$root"/scripts/*.sh "$root"/reviewers/*.sh; do check "bash -n ${f#$root/}" bash -n "$f"; done
-check "py_compile" python3 -m py_compile "$root/scripts/cfg.py" "$root/scripts/bk.py" "$root/scripts/backlog.py" "$root/scripts/ui.py" "$root/scripts/state.py" "$root/scripts/shellscan.py" "$root/scripts/hooks.py" "$root/scripts/batches.py"
+check "py_compile" python3 -m py_compile "$root/scripts/cfg.py" "$root/scripts/bk.py" "$root/scripts/backlog.py" "$root/scripts/ui.py" "$root/scripts/state.py" "$root/scripts/shellscan.py" "$root/scripts/hooks.py" "$root/scripts/batches.py" "$root/scripts/pr-wait.py"
 
 echo "## cfg.py"
 cat >"$T/c.md" <<'EOF'
@@ -916,8 +916,19 @@ check "P2: README says the worker can't push" grep -qF "so the worker can't push
 check "L4: README says the end of the turn hands the report back" grep -qF 'and the end of the turn (a `Stop` hook) hands it back once' "$rd"
 check "L5: README says a continued session keeps its run" grep -qF 'through an alias file `runs/<new id>.json`' "$rd"
 check "README: TaskStop refusals as the guard has them" grep -qF 'TaskStop is refused with no id or with a batch name, and for a worker before `hooks.py stopping`' "$rd"
+echo "## SKILL.md and README: pr-wait.py"
+step7=$(awk '/^### 7\. WAIT/{f=1;next} /^### 8\. /{f=0} f' "$sk")
+w41=$(awk '/^  1\. \*\*Verify on the head SHA\.\*\*/{f=1} f&&/^  2\. \*\*/{f=0} f' "$sk")
+check "step 7 runs pr-wait.py" grep -qF 'pr-wait.py" <n> <sha>' <<<"$step7"
+check "step 7 has the exit table" bash -c "grep -qF '| 3 | \`ci-failed\` |' <<<\"\$1\" && grep -qF '| 8 | \`ceiling\` |' <<<\"\$1\" && grep -qF '| 9 | \`query-failed\` |' <<<\"\$1\"" _ "$step7"
+check "step 7 removed old manual gh polling and poll hygiene prose" bash -c "! grep -qF 'Poll hygiene' <<<\"\$1\" && ! grep -qF 'Poll \`gh pr view' <<<\"\$1\"" _ "$step7"
+check "W4.1 uses pr-wait.py" grep -qF 'pr-wait.py" <n> <sha>' <<<"$w41"
+check "W4.1 removed old manual check listing prose" bash -c "! grep -qF 'list check runs with pagination' <<<\"\$1\"" _ "$w41"
+check "README documents pr-wait.py" grep -qF 'scripts/pr-wait.py <pr> <sha>' "$rd"
+
 echo "## backlog.py + ui.py"
 check "test_backlog.py" python3 "$root/tests/test_backlog.py"
+check "test_pr_wait.py" python3 "$root/tests/test_pr_wait.py"
 check "test_ui_api.py" python3 "$root/tests/test_ui_api.py"
 check "test_state.py" python3 "$root/tests/test_state.py"
 check "test_batches.py" python3 "$root/tests/test_batches.py"
