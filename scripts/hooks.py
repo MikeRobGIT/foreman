@@ -1450,7 +1450,7 @@ HANDLERS['subagent-stop'] = subagent_stop
 
 # ---- piece 8: script allow ------------------------------------------------------------------------
 
-SCRIPTS = ('gate-lock.sh', 'wt-setup.sh', 'review.sh', 'bk.py', 'hooks.py', 'batches.py', 'backlog.py')
+SCRIPTS = ('gate-lock.sh', 'wt-setup.sh', 'review.sh', 'bk.py', 'hooks.py', 'batches.py', 'backlog.py', 'pr-wait.py')
 OWN_OPTS = ('--', '--check', '--spec', '--dry-run')
 BAD_TEXT = re.compile(r'[\n\r`<>]|\$\(|\$\{')
 BAD_ARG = re.compile(r'[\'"$`\\;|&<>\x00-\x1f\x7f]')
@@ -1494,6 +1494,19 @@ def script_args_ok(name, args, repo, h, cwd):
                 i += 1
             elif rest[i] in ('--tag', '--done', '--limit') and i + 1 < len(rest) and plain(rest[i + 1]) \
                     and not rest[i + 1].startswith('-'):
+                i += 2
+            else:
+                return False
+        return True
+    if name == 'pr-wait.py':   # read-only wait for bots + CI: `<pr> <sha> [--interval N] [--max-minutes N] [--once]`
+        if len(args) < 2 or not re.fullmatch(r'[1-9]\d*', args[0]) or not re.fullmatch(r'[0-9a-fA-F]{7,40}', args[1]):
+            return False
+        rest, i = args[2:], 0
+        while i < len(rest):
+            if rest[i] == '--once':
+                i += 1
+            elif (rest[i] in ('--interval', '--max-minutes') and i + 1 < len(rest)
+                  and re.fullmatch(r'\d+(?:\.\d+)?', rest[i + 1]) and float(rest[i + 1]) > 0):
                 i += 2
             else:
                 return False
