@@ -3102,10 +3102,15 @@ class BatchStateWorkerTest(BatchStateCase):
                         f'python3 {script} show --json --session S1', f'python3 {script} table checkpoint {self.wave}',
                         f'python3 {script} note {self.b1} minors /tmp/m.txt', f'{script} task {self.b1} add timer b1',
                         f'python3 {script} next', f'python3 {script} next {self.b1}',
+                        f'python3 {script} next --session S1', f'python3 {script} show --session S1',
+                        f'python3 {script} stamp {self.b1} booked --session S1',
+                        f'python3 {script} table checkpoint {self.wave} --session S1',
                         f'python3 {script} reconcile', f'python3 {script} reconcile {self.b1}',
+                        f'python3 {script} reconcile {self.b1} --session S1',
                         f'python3 {script} reconcile --all --dry-run'):
             self.assertTrue(allowed(command), command)
         for command in (f'python3 {script} set {self.b1} status=spec', f'python3 {script} next',
+                        f'python3 {script} next --session S1', f'python3 {script} stamp {self.b1} booked --session S1',
                         f'python3 {script} reconcile --all'):
             self.assertFalse(allowed(command, agent='a1'), command)
         for command in (f"python3 {script} note {self.b1} minors 'a;b'", f'python3 {script} set x rows=$X',
@@ -3174,8 +3179,28 @@ class SessionStartTest(Case):
         ctx = out['additionalContext']
         self.assertIn('/foreman parallel 2 --auto-merge', ctx)
         self.assertIn('re-read the foreman skill', ctx)
-        self.assertIn(f'python3 {SCRIPTS}/batches.py next', ctx)
-        self.assertIn(f'python3 {SCRIPTS}/batches.py show', ctx)
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next`', ctx)
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py show`', ctx)
+        self.assertNotIn('--session', ctx)
+
+    def test_a_compaction_in_a_non_default_run_includes_session_flag(self):
+        self.fx.start_run(sid='S1', prompt='/foreman parallel 2')
+        time.sleep(0.01)
+        self.fx.start_run(sid='S2', prompt='/foreman parallel 2')
+        out_s1 = self.compact(sid='S1')
+        ctx_s1 = out_s1['additionalContext']
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next --session S1`', ctx_s1)
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py show --session S1`', ctx_s1)
+        for cmd in (f'python3 {SCRIPTS}/batches.py next --session S1',
+                    f'python3 {SCRIPTS}/batches.py show --session S1'):
+            perm, _ = self.fx.hook('permission', self.fx.payload('Bash', {'command': cmd}, sid='S1',
+                                                                 event='PermissionRequest'))
+            self.assertIsNotNone(perm, cmd)
+        out_s2 = self.compact(sid='S2')
+        ctx_s2 = out_s2['additionalContext']
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next`', ctx_s2)
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py show`', ctx_s2)
+        self.assertNotIn('--session', ctx_s2)
 
     def test_a_compaction_with_no_run_says_nothing(self):
         self.assertIsNone(self.compact())

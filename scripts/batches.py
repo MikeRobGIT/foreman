@@ -224,18 +224,40 @@ def canonical(dirs, sid):
     return sid
 
 
+def live_runs(dirs):
+    live = []
+    for d in dirs:
+        for p in glob.glob(os.path.join(glob.escape(d), 'runs', '*.json')):
+            m = state.read_json(p)
+            if isinstance(m, dict) and 'alias' not in m and time.time() - float(m.get('touched', 0)) < RUN_TTL:
+                live.append((float(m.get('touched', 0)), os.path.basename(p)[:-len('.json')]))
+    live.sort(reverse=True)
+    return live
+
+
+def default_session(dirs):
+    """The session a bare command (no --session, no FOREMAN_SESSION) resolves to."""
+    live = live_runs(dirs)
+    if not live:
+        return 'nosession'
+    sid = live[0][1]
+    return canonical(dirs, sid) if NAME.fullmatch(sid) else sid
+
+
+def invoking_session(dirs):
+    """The invoking process's canonical session: FOREMAN_SESSION, else the only live run. None when that's a guess."""
+    sid = os.environ.get('FOREMAN_SESSION')
+    if sid:
+        return canonical(dirs, sid) if NAME.fullmatch(sid) else sid
+    return default_session(dirs) if len({s for _, s in live_runs(dirs)}) <= 1 else None
+
+
 def session_id(dirs, given):
     sid = given or os.environ.get('FOREMAN_SESSION')
     if not sid:
-        live = []
-        for d in dirs:
-            for p in glob.glob(os.path.join(glob.escape(d), 'runs', '*.json')):
-                m = state.read_json(p)
-                if isinstance(m, dict) and 'alias' not in m and time.time() - float(m.get('touched', 0)) < RUN_TTL:
-                    live.append((float(m.get('touched', 0)), os.path.basename(p)[:-len('.json')]))
+        live = live_runs(dirs)
         if not live:
             return 'nosession'
-        live.sort(reverse=True)
         sid = live[0][1]
         if len({s for _, s in live}) > 1:
             print(f'batches.py: {len({s for _, s in live})} live runs; using session {sid}, the most recently touched '
@@ -511,8 +533,12 @@ def cmd_show(store, args):
 REVIEWER_TIMEOUT = 20 * 60
 
 
-def bcmd(*parts):
-    return f'python3 {HERE}/batches.py ' + ' '.join(parts)
+def _bcmd(*parts, session=None):
+    tail = ('--session', session) if session else ()
+    return f'python3 {HERE}/batches.py ' + ' '.join((*parts, *tail))
+
+
+bcmd = _bcmd
 
 
 def hcmd(*parts):
@@ -634,8 +660,25 @@ def pr_reviewer_since(b):
     return 0.0
 
 
-def next_step(b, limits, now):
+def _omit_hooks_cmd(step, session):
+    """Drop any hooks.py command when asking about another session: hooks.py always acts on the invoking session."""
+    action, why, cmd = step
+    if cmd.startswith(hcmd()):
+        return (action, f'{why}; must be run from session {session}', '')
+    return step
+
+
+def next_step(b, limits, now, session=None, same_session=False):
     """Pure decision for one batch (no I/O, no clock): returns (action, why, command). Never returns a merge command."""
+    step = _next_step(b, limits, now, session=session)
+    if session and not same_session:
+        return _omit_hooks_cmd(step, session)
+    return step
+
+
+def _next_step(b, limits, now, session=None):
+    def bcmd(*parts):
+        return _bcmd(*parts, session=session)
     name = b['batch']
     st = b.get('status') or 'spec'
     if st in TERMINAL:
@@ -908,20 +951,22 @@ def format_next(name, action, why, cmd):
     return f'{name}  {action}: {why}' + (f'  | {cmd}' if cmd else '')
 
 
-def cmd_next(store, args):
+def cmd_next(store, args, explicit_session=False):
     if len(args) > 1 or any(a.startswith('-') for a in args):
         raise Usage('next takes at most one batch')
     limits, now = next_limits(store), time.time()
+    session = store.sid if explicit_session or store.sid != default_session(store.dirs) else None
+    same_session = store.sid == invoking_session(store.dirs)
     if args:
         if not NAME.fullmatch(args[0]):
             raise Usage(f'bad batch name: {args[0]}')
         b = store.read(args[0] + '.json')
         if b is None:
             raise Fail(f'no batch {args[0]} in session {store.sid}')
-        print(format_next(b['batch'], *next_step(b, limits, now)))
+        print(format_next(b['batch'], *next_step(b, limits, now, session=session, same_session=same_session)))
         return
     for b in store.batches():
-        step = next_step(b, limits, now)
+        step = next_step(b, limits, now, session=session, same_session=same_session)
         if step[0] == 'done':
             continue
         print(format_next(b['batch'], *step))
@@ -1215,7 +1260,7 @@ def run(argv):
     if cmd == 'show':
         return cmd_show(store, rest)
     if cmd == 'next':
-        return cmd_next(store, rest)
+        return cmd_next(store, rest, explicit_session=given is not None)
     if cmd == 'reconcile':
         return cmd_reconcile(store, rest)
     if cmd == 'table':

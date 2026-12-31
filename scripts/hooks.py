@@ -395,13 +395,19 @@ def session_start(h):
             f.write(('\n' if text and not text.endswith('\n') else '') + f'export FOREMAN_SESSION={sid}\n')
     if h.inp.get('source') == 'compact':   # a long wave compacts away the skill's steps: say where they are
         repo = repo_at(h.cwd)
-        m = marker(repo, h.run_sid(repo)) if repo else None
+        run_sid = h.run_sid(repo) if repo else None
+        m = marker(repo, run_sid) if repo else None
         if m:
+            env_sid = os.environ.get('FOREMAN_SESSION')
+            bare_env = batches.canonical(repo.dirs, env_sid) if env_sid and not path else None
+            suffix = (f' --session {run_sid}'
+                      if run_sid != batches.default_session(repo.dirs)
+                      or (bare_env is not None and bare_env != run_sid) else '')
             print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext':
                   f"foreman: this session is in a run (`/foreman {m[1].get('args') or ''}`) and its context was just compacted. "
                   'Before the next step, re-read the foreman skill: the Steps for a serial pass, and for `parallel` the '
-                  f'Orchestrator W-steps. Batch state is on disk, not in your context: `python3 {HERE}/batches.py next` '
-                  f'prints the next step for each unfinished batch, and `python3 {HERE}/batches.py show` lists every '
+                  f'Orchestrator W-steps. Batch state is on disk, not in your context: `python3 {HERE}/batches.py next{suffix}` '
+                  f'prints the next step for each unfinished batch, and `python3 {HERE}/batches.py show{suffix}` lists every '
                   'batch with its status, tasks and remaining time.'}}))
 
 

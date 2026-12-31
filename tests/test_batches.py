@@ -1,6 +1,7 @@
 # tests/test_batches.py: scripts/batches.py in a temp repo with a temp FOREMAN_HOME and HOME (never ~/.claude/foreman)
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1513,6 +1514,57 @@ class NextStepTest(unittest.TestCase):
             self.assertEqual((action, cmd), ('unclear', ''), bad)
             self.assertTrue(why)
 
+    def test_next_step_with_session_appends_flag_to_batches_commands_only(self):
+        cases = (
+            self.rec(status='spec'),                                                                    # launch
+            self.rec(status='spec', stamps=[['sent', 1000]]),                                           # park timed-out
+            self.rec(status='spec', bounces=0, stamps=[['sent', 1000], ['stopped', 1200]]),             # resume
+            self.rec(status='spec', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]]),           # review
+            self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]],          # stop-task
+                     tasks=[{'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': True, 'live': True}]),
+            self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]],          # record-failed-round
+                     tasks=[{'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': False, 'live': False},
+                            {'kind': 'reviewer', 'id': 'ag2', 'added': 2900, 'verdict': False, 'live': False}]),
+            self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]],          # pass
+                     rounds=[{'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'pass',
+                              'crit': 0, 'imp': 0, 'minor': 0}]),
+            self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]],          # revise
+                     rounds=[{'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'revise',
+                              'crit': 0, 'imp': 1, 'minor': 0}]),
+            self.rec(status='passed', reviewed_sha=SHA1),                                               # checkpoint
+            self.rec(status='released', branch='feat', stamps=[['sent', 1000], ['ended', 2000]]),       # reconcile
+            self.rec(status='merged', pr=10),                                                           # bookkeep
+            self.rec(status='pr', pr=42, pr_rounds=6,                                                   # pr stop w/ live rev
+                     tasks=[{'kind': 'reviewer', 'id': 'r9', 'added': 1000, 'verdict': False, 'live': True}]),
+        )
+        for b in cases:
+            _, _, bare = batches.next_step(b, self.LIMITS, 10_000)
+            _, _, pinned = batches.next_step(b, self.LIMITS, 10_000, session='S1')
+            self.assertIn('batches.py ', bare)
+            self.assertNotIn('--session', bare)
+            self.assertEqual(pinned, bare + ' --session S1')
+        # hooks.py commands act on the invoking session and have no --session option:
+        # for another session, keep the action, omit the command, and name the session in the reason
+        action, why, rel = batches.next_step(self.rec(status='passed', reviewed_sha=SHA1),
+                                             dict(self.LIMITS, auto=True), 10_000, session='S1')
+        self.assertEqual((action, rel), ('release', ''))
+        self.assertIn('session S1', why)
+        # when the asked-about session is the invoking session, print the hooks.py command as today
+        action, why, rel = batches.next_step(self.rec(status='passed', reviewed_sha=SHA1),
+                                             dict(self.LIMITS, auto=True), 10_000, session='S1', same_session=True)
+        self.assertEqual(action, 'release')
+        self.assertIn('hooks.py release ', rel)
+        self.assertNotIn('--session', rel)
+        # any other hooks.py command (such as stopping or forget) follows the same rule
+        for verb in ('stopping', 'forget'):
+            action, why, cmd = batches._omit_hooks_cmd(('stop', 'reason', batches.hcmd(verb, self.B)), 'S1')
+            self.assertEqual((action, cmd), ('stop', ''))
+            self.assertIn('session S1', why)
+        # session-independent non-batches.py commands still print without --session
+        _, _, ver = batches.next_step(self.rec(status='pr', pr=42), self.LIMITS, 10_000, session='S1')
+        self.assertIn('gh pr view 42', ver)
+        self.assertNotIn('--session', ver)
+
 
 class NextCliTest(Base):
     def test_next_cli_lists_unfinished_current_run_batches_and_single_batch(self):
@@ -1600,6 +1652,115 @@ class NextCliTest(Base):
         self.assertIn('W6', w5)
         self.assertIn('`merged`, `closed` or `parked`', w5)
         self.assertIn('run report', w5)
+
+    def _permission_allowed(self, command, sid='S1'):
+        payload = {'hook_event_name': 'PermissionRequest', 'session_id': sid, 'cwd': self.work,
+                   'tool_name': 'Bash', 'tool_input': {'command': command}}
+        p = subprocess.run([sys.executable, HOOKS, 'permission'], input=json.dumps(payload),
+                           capture_output=True, text=True, cwd=self.work, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return bool(p.stdout.strip()) and json.loads(p.stdout)['hookSpecificOutput']['decision']['behavior'] == 'allow'
+
+    def test_next_carries_session_when_explicit_or_non_default_and_omits_for_default(self):
+        # S2 is touched after S1, so S2 is the default session
+        self.marker('S2', started=self.t0, touched=time.time() + 10)
+        b_rel = name_at(self.t0 + 120, 'w1c')
+        b_pr = name_at(self.t0 + 120, 'w1d')
+        self.put(self.b1, sid='S1', status='merged', pr=10)
+        self.put(self.b2, sid='S1', status='passed', reviewed_sha=SHA1)
+        self.put(b_rel, sid='S1', status='released', branch='feat-s1', stamps=[['sent', 1000], ['ended', 2000]])
+        self.put(b_pr, sid='S1', status='pr', pr=42)
+        # S2 also has self.b1 (unbooked) so following a bare command would mutate S2 instead of S1
+        self.put(self.b1, sid='S2', status='merged', pr=20)
+
+        # 1. Explicit --session S1 while S2 is default: every batches.py command carries --session S1
+        p = self.run_cli('next', '--session', 'S1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        by_b = {l.split()[0]: l for l in p.stdout.splitlines()}
+        cmds = {k: v.split('  | ', 1)[1] for k, v in by_b.items()}
+        for k in (self.b1, self.b2, b_rel):
+            self.assertTrue(cmds[k].endswith(' --session S1'), cmds[k])
+            self.assertTrue(self._permission_allowed(cmds[k], sid='S1'), cmds[k])
+        self.assertNotIn('--session', cmds[b_pr])   # gh pr view is not a batches.py command
+
+        # Following the suggested command verbatim mutates S1 and leaves S2 untouched
+        run_cmd = shlex.split(cmds[self.b1])
+        run_cmd[0] = sys.executable
+        res = subprocess.run(run_cmd, capture_output=True, text=True, cwd=self.work, env=self.env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('booked', [k for k, _ in self.show(self.b1)['stamps']])
+        self.assertNotIn('booked', [k for k, _ in state.read_json(self.file(self.b1, sid='S2'))['stamps']])
+
+        # 2. Resolved via FOREMAN_SESSION=S1 while S2 is default: carries --session S1
+        p_env = self.run_cli('next', self.b2, env=dict(self.env, FOREMAN_SESSION='S1'))
+        self.assertEqual(p_env.returncode, 0, p_env.stderr)
+        self.assertTrue(p_env.stdout.strip().endswith(' --session S1'), p_env.stdout)
+
+        # 3. Resolved via alias S1_alias -> S1 while S2 is default: carries canonical --session S1
+        state.write_json(os.path.join(self.dirs[0], 'runs', 'S1_alias.json'),
+                         {'alias': 'S1', 'touched': time.time() + 20})
+        p_alias = self.run_cli('next', self.b2, '--session', 'S1_alias')
+        self.assertEqual(p_alias.returncode, 0, p_alias.stderr)
+        self.assertTrue(p_alias.stdout.strip().endswith(' --session S1'), p_alias.stdout)
+
+        # 4. Explicit --session S2 even when S2 is default: carries --session S2
+        p_exp = self.run_cli('next', self.b1, '--session', 'S2')
+        self.assertEqual(p_exp.returncode, 0, p_exp.stderr)
+        self.assertTrue(p_exp.stdout.strip().endswith(' --session S2'), p_exp.stdout)
+
+        # 5. Bare command with default session S2: output stays without --session
+        p_def = self.run_cli('next', self.b1)
+        self.assertEqual(p_def.returncode, 0, p_def.stderr)
+        self.assertNotIn('--session', p_def.stdout)
+
+        # 6. Single live run with FOREMAN_SESSION matching the default: output stays without --session
+        os.remove(os.path.join(self.dirs[0], 'runs', 'S2.json'))
+        p_match = self.run_cli('next', self.b2, env=dict(self.env, FOREMAN_SESSION='S1'))
+        self.assertEqual(p_match.returncode, 0, p_match.stderr)
+        self.assertNotIn('--session', p_match.stdout)
+
+    def test_next_omits_hooks_command_for_other_session_and_keeps_for_invoking(self):
+        now = time.time()
+        state.write_json(os.path.join(self.dirs[0], 'runs', 'S1.json'),
+                         {'started': self.t0, 'touched': now, 'args': 'parallel 2 --auto-merge'})
+        state.write_json(os.path.join(self.dirs[0], 'runs', 'S2.json'),
+                         {'started': self.t0, 'touched': now + 10, 'args': 'parallel 2 --auto-merge'})
+        state.write_json(os.path.join(self.dirs[0], 'runs', 'S1_alias.json'),
+                         {'alias': 'S1', 'touched': now + 20})
+        self.put(self.b1, sid='S1', status='passed', reviewed_sha=SHA1)
+        self.put(self.b1, sid='S2', status='passed', reviewed_sha=SHA1)
+
+        # Asking about a session other than the invoking one: keep action, omit hooks.py command, name session in reason
+        for args, env, target in (
+            (('next', self.b1, '--session', 'S1'), dict(self.env, FOREMAN_SESSION='S2'), 'S1'),
+            (('next', self.b1, '--session', 'S1'), self.env, 'S1'),
+            (('next', self.b1, '--session', 'S2'), self.env, 'S2'),   # two live runs: which one is asking is a guess
+            (('next', self.b1, '--session', 'S2'), dict(self.env, FOREMAN_SESSION='S1'), 'S2'),
+            (('next', self.b1, '--session', 'S1_alias'), dict(self.env, FOREMAN_SESSION='S2'), 'S1'),
+        ):
+            p = self.run_cli(*args, env=env)
+            self.assertEqual(p.returncode, 0, (args, p.stderr))
+            line = p.stdout.strip()
+            self.assertIn('  release: ', line, args)
+            self.assertNotIn('  | ', line, args)
+            self.assertNotIn('hooks.py', line, args)
+            self.assertIn(f'session {target}', line, args)
+
+        # Asking about the invoking session (explicitly named or not, including via alias): print hooks.py release
+        for args, env in (
+            (('next', self.b1, '--session', 'S1'), dict(self.env, FOREMAN_SESSION='S1')),
+            (('next', self.b1), dict(self.env, FOREMAN_SESSION='S1')),
+            (('next', self.b1, '--session', 'S1'), dict(self.env, FOREMAN_SESSION='S1_alias')),
+            (('next', self.b1, '--session', 'S1_alias'), dict(self.env, FOREMAN_SESSION='S1_alias')),
+            (('next', self.b1), dict(self.env, FOREMAN_SESSION='S1_alias')),
+            (('next', self.b1), self.env),
+        ):
+            p = self.run_cli(*args, env=env)
+            self.assertEqual(p.returncode, 0, (args, p.stderr))
+            line = p.stdout.strip()
+            self.assertIn('  release: ', line, args)
+            self.assertIn(f'  | python3 {SCRIPTS}/hooks.py release {self.b1} {SHA1}', line, args)
+            self.assertNotIn('--session', line, args)
 
 
 if __name__ == '__main__':
