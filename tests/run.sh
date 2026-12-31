@@ -487,20 +487,57 @@ check "spec mode: diff-in-prompt adapters exhaust the chain (exit 1)" test $? = 
 check "...each with exit 10, not a hard error" test "$(grep -c 'exit 10' "$T/out/ro3.log.attempts")" = 2
 check "...each naming spec mode" test "$(grep -c 'spec mode needs an adapter' "$T/out/ro3.log.attempts")" = 2
 check "...without calling either CLI" bash -c "! ls '$T'/spec-*.called >/dev/null 2>&1"
-for a in claude opencode; do check "$a.sh is marked reads-repo" grep -q '^# foreman: reads-repo' "$root/reviewers/$a.sh"; done
-for a in agy hermes openclaw pi prime-agent; do check "$a.sh is not marked reads-repo" bash -c "! grep -q '^# foreman: reads-repo' '$root/reviewers/$a.sh'"; done
+for a in claude opencode agy; do check "$a.sh is marked reads-repo" grep -q '^# foreman: reads-repo' "$root/reviewers/$a.sh"; done
+for a in hermes openclaw pi prime-agent; do check "$a.sh is not marked reads-repo" bash -c "! grep -q '^# foreman: reads-repo' '$root/reviewers/$a.sh'"; done
 cat >"$F/opencode" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$@" >"$OPENCODE_ARGS"
 echo '{"type":"text","part":{"text":"spec review by opencode"}}'
 EOF
 chmod +x "$F/opencode"
-export OPENCODE_ARGS=$T/opencode.args
+export OPENCODE_ARGS=$T/opencode.args FOREMAN_SANDBOX_EXEC=/nonexistent   # sandboxed, the fake CLI could not record its arguments
 chain 60 30 200 opencode >"$T/chain.md"; PATH=$F:$PATH sv --spec "docs/my specs/d.md" "$fork" "$T/out/oc.log"
 check "opencode lands in spec mode" grep -q '^opencode' "$T/out/oc.log.reviewer"
 check "...with the plan agent" bash -c "grep -A1 -x -- --agent '$OPENCODE_ARGS' | grep -qx plan"
 chain 60 30 200 opencode >"$T/chain.md"; PATH=$F:$PATH sv "$fork" "$T/out/oc2.log"
 check "opencode review mode: no --agent" bash -c "! grep -qx -- --agent '$OPENCODE_ARGS'"
+cat >"$F/opencode" <<'EOF'
+#!/bin/bash
+[ "$1" = --version ] && { echo "opencode v$OPENCODE_V"; exit 0; }
+printf '%s\n' "$@" >"$OPENCODE_ARGS"; printf '%s' "$OPENCODE_CONFIG_CONTENT" >"$OPENCODE_ARGS.config"
+git -C "$PWD" diff --output=PWNED HEAD 2>/dev/null; [ -e PWNED ] && w=wrote || w=refused
+echo '{"type":"text","part":{"text":"review by opencode: write '$w'"}}'
+EOF
+printf -- '---\nreviewers:\n  - { use: opencode, model: p/m, effort: max }\n---\n' >"$T/chain.md"
+OPENCODE_V=2.6.7 PATH=$F:$PATH sv "$fork" "$T/out/oc3.log"
+check "opencode v2: the effort is part of the model" grep -qx 'p/m#max' "$OPENCODE_ARGS"
+check "opencode v2: its own server, so the rules reach it" grep -qx -- --standalone "$OPENCODE_ARGS"
+check "opencode v2: no v1 flags" bash -c "! grep -qxE -- '--pure|--variant' '$OPENCODE_ARGS'"
+check "opencode v2: the config denies edits and unlisted commands" python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["permission"]; assert p["edit"]=="deny" and p["bash"]["*"]=="deny"' "$OPENCODE_ARGS.config"
+OPENCODE_V=1.18.0 PATH=$F:$PATH sv "$fork" "$T/out/oc4.log"
+check "opencode v1: keeps --pure and --variant" bash -c "grep -qx -- --pure '$OPENCODE_ARGS' && grep -A1 -x -- --variant '$OPENCODE_ARGS' | grep -qx max"
+unset FOREMAN_SANDBOX_EXEC; rm -f PWNED
+if [ -x /usr/bin/sandbox-exec ]; then
+  OPENCODE_V=2.6.7 PATH=$F:$PATH sv "$fork" "$T/out/oc5.log"
+  check "opencode: the sandbox refuses git diff --output" bash -c "grep -q 'write refused' '$T/out/oc5.log' && test ! -e PWNED"
+fi
+cat >"$F/agy" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$@" >"$TMPDIR/args"
+touch "$PWD/PWNED" 2>/dev/null && w=wrote || w=refused
+cat "$PWD/.env.probe" >/dev/null 2>&1 && r=read || r=refused
+printf '{"status":"SUCCESS","response":"review by agy: write %s, env %s"}' "$w" "$r"
+EOF
+chmod +x "$F/agy"; echo SECRET=1 >.env.probe
+chain 60 30 200 agy >"$T/chain.md"
+if [ -x /usr/bin/sandbox-exec ]; then
+  PATH=$F:$PATH sv "$fork" "$T/out/agy.log"
+  check "agy: the sandbox refuses a write in the repo" bash -c "grep -q 'write refused' '$T/out/agy.log' && test ! -e PWNED"
+  check "agy: the sandbox refuses to read an env file" grep -q 'env refused' "$T/out/agy.log"
+fi
+FOREMAN_SANDBOX_EXEC=/nonexistent PATH=$F:$PATH sv "$fork" "$T/out/agy2.log"
+check "agy: falls through without sandbox-exec" grep -q 'agy.*exit 10' "$T/out/agy2.log.attempts"
+rm -f .env.probe PWNED
 unset OPENCODE_ARGS
 cd "$T"
 echo "## custom.sh placeholders"

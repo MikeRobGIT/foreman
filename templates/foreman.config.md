@@ -22,7 +22,7 @@ review_bots: []                 # PR bots step 7 waits for, e.g. [claude] [disco
 # --- cross-model review (step 6), run by ${CLAUDE_PLUGIN_ROOT}/scripts/review.sh ---------------------
 # Tried in order; the first reviewer that lands a real review wins. A reviewer falls through on quota,
 # credits, auth, an unknown model, a rate limit, a stall or a timeout. Repo-reading adapters (codex,
-# opencode, claude) belong first; diff-in-prompt adapters (muse, prime-agent, agy, pi, openclaw, hermes)
+# opencode, claude, agy) belong first; diff-in-prompt adapters (muse, prime-agent, pi, openclaw, hermes)
 # only see the diff. Every listed provider may receive your diff.
 reviewers:
   # - { use: codex, model: gpt-6.1-sol, effort: medium }

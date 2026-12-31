@@ -60,3 +60,21 @@ finish() {
   [ -s "$log" ] && grep -q '[^[:space:]]' "$log" || fall "exit 0 but no review text"
   exit 0
 }
+
+# read_only_exec <state dir>... -- <cmd...>: exec the tool where every write is refused outside its own state dirs,
+# $log.tmp (its TMPDIR) and /dev, and where env files and common credential stores can't be read. A CLI's own
+# permission rules aren't enough: `git diff --output=<file>` passes an allowlist of read-only git commands.
+# Without sandbox-exec (not macOS) the tool runs with its own rules only; an adapter that has none must fall through.
+SANDBOX=${FOREMAN_SANDBOX_EXEC:-/usr/bin/sandbox-exec}
+read_only_exec() {
+  local home tmp p d i=0 args=()
+  if [ ! -x "$SANDBOX" ]; then while [ "$1" != -- ]; do shift; done; shift; exec "$@"; fi
+  home=$(cd "$HOME" && pwd -P); mkdir -p "$log.tmp"; tmp=$(cd "$log.tmp" && pwd -P)
+  p='(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "/dev") (subpath (param "TMP"))'
+  while [ "$1" != -- ]; do i=$((i + 1)); args+=(-D "S$i=$1"); p="$p (subpath (param \"S$i\"))"; shift; done; shift
+  p="$p)(deny file-read* (regex #\"/\\.env[^/]*\$\")"
+  for d in .ssh .aws .gnupg .netrc .kube .docker .npmrc .config/gh .config/gcloud; do
+    i=$((i + 1)); args+=(-D "S$i=$home/$d"); p="$p (subpath (param \"S$i\"))"
+  done
+  TMPDIR=$tmp exec "$SANDBOX" -D "TMP=$tmp" "${args[@]}" -p "$p)" "$@"
+}
