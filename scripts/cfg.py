@@ -121,6 +121,7 @@ DEFAULTS = {
     'design_spec_dir': 'docs/superpowers/specs',
     'spec_review_rounds': '3',
     'spec_phase_timeout': '60',
+    'parallel_worker_timeout': '90',
     'status_pane': 'true',
 }
 

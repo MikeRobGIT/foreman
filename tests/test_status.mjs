@@ -98,6 +98,35 @@ test('batch rows: status with round or PR; the PR cells only for a batch with a 
   assert.equal(batchSummary([batchRow({ batch: 'x', status: 'spec' }, null, null, [], [])]), '1 batch · 1 spec')
 })
 
+test('merged and closed batches: terminal display, separate merged count, no PR cells', () => {
+  const list = [
+    { batch: '20261004-0930-w1a', status: 'merged', pr: 713, rounds: [{}] },
+    { batch: '20261004-0930-w1b', status: 'closed', pr: 714, rounds: [{}] },
+    { batch: '20261004-0930-w1c', status: 'pr', pr: 12, rounds: [{}] },
+  ]
+  assert.deepEqual(list.map(batchStatus), ['PR #713 merged', 'PR #714 closed', 'PR #12'])
+  const rows = list.map((b) => batchRow(b, b.status === 'pr' ? PR : null, b.status === 'pr' ? { threads: 0, authors: [] } : null, ['test'], []))
+  assert.deepEqual(formatBatchRows(rows), [
+    '20261004-0930-w1a  PR #713 merged',
+    '20261004-0930-w1b  PR #714 closed',
+    '20261004-0930-w1c  PR #12          012345678  ci ✓  bots —  threads 0  clean',
+  ])
+  assert.equal(batchSummary(rows), '3 batches · 1 PR · 1 merged · 1 closed · 1 green')
+})
+
+test('collect: skips gh pr view for merged and closed batches', async () => {
+  const list = [
+    { batch: '20261004-0930-w1a', status: 'merged', pr: 713, rounds: [{}] },
+    { batch: '20261004-0930-w1b', status: 'closed', pr: 714, rounds: [{}] },
+  ]
+  const { $, calls } = routed([[/batches\.py show --json --session S1/, JSON.stringify(list)], ...WORLD])
+  const v = await collect($)
+  assert.equal(v.kind, 'batches')
+  assert.deepEqual(lines(v), ['20261004-0930-w1a  PR #713 merged', '20261004-0930-w1b  PR #714 closed'])
+  assert.equal(statusText(v), '2 batches · 1 merged · 1 closed')
+  assert.ok(!calls.some((c) => c.startsWith('gh ')))
+})
+
 function routed(routes) {
   const calls = []
   const $ = {

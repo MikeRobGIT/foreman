@@ -55,8 +55,11 @@ In `parallel N`, every batch starts with a spec, not code:
 - **Parking.** A batch that can't pass within `spec_review_rounds` rounds, or within `spec_phase_timeout`
   minutes of worker time, is parked, and so is one whose spec has a `Blocking` open question or whose worker you
   stopped. Its spec is committed with a `Status: parked` line, and its rows get a note.
-- **The tables.** Batch state lives on disk (`scripts/batches.py`), not in the orchestrator's context. The
-  checkpoint table and the run report's spec-phase table are printed from it, and with the hooks enabled the
+- **The tables.** Batch state lives on disk (`scripts/batches.py`), not in the orchestrator's context, with
+  terminal statuses `merged`, `closed` and `parked` (plus a `booked` stamp once W5 bookkeeping is open).
+  `batches.py next` prints the next step for each unfinished or unbooked batch; `batches.py reconcile` reads
+  GitHub through `gh` to sync `released` and `pr` batches (writing only the batch files, never a run history).
+  The checkpoint table and the run report's spec-phase table are printed from it, and with the hooks enabled the
   checkpoint question waits until the table is in the orchestrator's text, and a run report missing from it is
   handed back once at the end of the turn.
 
@@ -108,7 +111,7 @@ worker's commit whose contents can't be told.
 
 Run-only pieces act while the session's **run marker** exists: a prompt starting `/foreman` (or `/loop … /foreman`;
 not `ui`, `init` or `seed`) writes it, the skill runs `hooks.py run-end` when the run ends, `/clear` and logout delete it,
-and it expires after 48 hours. After a compaction in a live run, the session-start hook says where the skill's steps and the batch state are (`batches.py show`), because a long wave compacts them away. A session moved to the background, forked or resumed gets a new id; it keeps the run
+and it expires after 48 hours. After a compaction in a live run, the session-start hook says where the skill's steps and the batch state are (`batches.py next`, `batches.py show`; `batches.py reconcile` reads GitHub through `gh` to sync `released` and `pr` batches to `pr`/`merged`/`closed`, writing only the batch files, never a run history), because a long wave compacts them away. A session moved to the background, forked or resumed gets a new id; it keeps the run
 through an alias file `runs/<new id>.json`, found from the `continued-in` record ending the old transcript. `/clear`
 and logout leave a run another live session may still own; a marker no session holds any more expires by its
 48-hour TTL.
@@ -274,7 +277,7 @@ spec mode (`FOREMAN_REVIEW_MODE=spec`; `_lib.sh` makes the others fall through).
 | `scripts/cfg.py <repo> <key> [default]` | read a config key (no PyYAML needed) |
 | `scripts/hooks.py <event>` | the hooks' dispatcher; orchestrator CLIs `run-end` (always exits 0), `release <batch> <sha>`, `stopping <batch>`, `forget <batch>` (these three exit 3 when the hooks are inactive) |
 | `scripts/state.py <path>` | print the repo's state dir (`~/.claude/foreman/<repo-key>`, or under `$FOREMAN_HOME`) |
-| `scripts/batches.py <command> …` | the parallel spec phase's batch state (`set`, `note`, `bump`, `stamp`, `task`, `add-round`, `show`) and its two tables (`table checkpoint <wave>`, `table report`); orchestrator only |
+| `scripts/batches.py <command> …` | the parallel spec phase's batch state (`set`, `note`, `bump`, `stamp` incl. `booked`, `task`, `add-round`, `show`; terminal statuses `merged`, `closed`, `parked`), `next` (next step per unfinished or unbooked batch), `reconcile` (reads GitHub through `gh` to sync `released`/`pr` batches; writes only the batch files, never a run history), and its two tables (`table checkpoint <wave>`, `table report`); orchestrator only |
 
 ## Tests
 

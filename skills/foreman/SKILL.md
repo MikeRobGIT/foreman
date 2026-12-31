@@ -166,8 +166,9 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
     `(` or `)` in single quotes (`'owned=app/home/[account]/page.tsx'`): an unquoted `[…]` fails under zsh and
     `(` is shell syntax in any shell. Free text (Minor findings, open questions, a park note) goes in a scratch
     file passed to `note`. A refused call (exit 1) names the problem: fix the
-    command and run it again, and never drop a state change. `batches.py show <batch>` prints the record with
-    its live task ids and its remaining spec-phase time.
+    command and run it again, and never drop a state change. `batches.py next` prints the next step for each
+    unfinished batch; `batches.py reconcile` syncs `released` and `pr` batches against GitHub;
+    `batches.py show <batch>` prints the record with its live task ids and remaining time.
     - Before launching, load the deferred tools with ToolSearch `select:TaskStop,Monitor`.
     - At launch, for each batch: `set <batch> status=spec rows=<id,…> owned=<file,…>`, then
       `task <batch> add worker fw-<batch>` and `stamp <batch> sent`, then start its timer (W3.5's clock) and
@@ -258,9 +259,9 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
        Blocking question parks the batch even when it lies outside the batch's rows.
      - **Never edit a worker's spec**, not even a typo: the hooks refuse a release at any SHA but the reviewed
        one. Minor findings go in the release message.
-  4. **Reviewer failures.** A read-only reviewer that fails, or isn't back in 20 minutes, is re-dispatched once;
-     TaskStop the superseded one by its recorded id, `task <batch> done <id>`, record the re-dispatch with
-     `task <batch> add reviewer <agent id>`, and ignore any late verdict from it. A round that still produces no
+  4. **Reviewer failures.** A read-only reviewer that fails, or isn't back in 20 minutes, is re-dispatched once
+     (in step 2c, once per parallel reviewer); TaskStop the superseded one by its recorded id, `task <batch> done <id>`, record the re-dispatch with
+     `task <batch> add reviewer <agent id> replaces=<old id>`, and ignore any late verdict from it. A round that still produces no
      verdict doesn't count, and a second such round parks the batch ("review could not run"). At the subagent
      concurrency limit ("Concurrent subagent limit reached"), queue the dispatch for the next wake: that is not
      a failure.
@@ -300,9 +301,9 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
        `sleep <parallel_worker_timeout × 60>` per comment round. Record each with `task <batch> add timer <id>`.
        Stop a superseded timer at `SPEC READY` and on every re-arm: TaskStop it by its id, then
        `task <batch> done <id>`.
-     - **On every wake**, recompute every bound for every batch from `batches.py show` and act on the exceeded
-       ones. Then re-arm a timer for each working batch, running reviewer and comment round whose timer has
-       ended. A stray wake is harmless.
+     - **On every wake**, run `python3 $FOREMAN/batches.py next` and act on each line it prints. Then re-arm a
+       timer for each working batch, running reviewer and comment round whose timer has ended. A stray wake is
+       harmless.
      - **Session caps.** Where background commands are capped (`-p`, SDK and cloud sessions: 30 minutes by
        default, 2 hours at most), every timer is `sleep min(remaining, cap − 60)`; re-arming covers the rest.
        Never use `timeout` (macOS lacks it). A chain killed at the cap counts as exhausted.
@@ -463,10 +464,12 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
      `python3 $FOREMAN/hooks.py stopping <batch>`, TaskStop every live `worker` task of the batch (`fw-<batch>`,
      `fw-<batch>-<k>`) by its id, and `task <batch> done <id>` (a finished worker teammate holds a terminal like
      a reviewer does; a TaskStop error for a task that already ended is ignored, and the task is still marked done). Then remove the worktree and the remote branch.
-  7. **After every merge** run `post_merge_check` (under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`, like every gate) on the updated main and confirm it ran tasks (a
+  7. **After every merge** run `python3 $FOREMAN/batches.py reconcile <batch>` (records `merged`), run
+     `post_merge_check` (under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`, like every gate) on the updated main and confirm it ran tasks (a
      change-scoped command such as `--affected` runs nothing on the default branch). Red: stop merging and
-     report; a fix or revert goes through a PR.
-- **W5 End of wave.** Pull main; run `{{gate}}` and `post_merge_check`, each under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`; red: stop. Then ONE bookkeeping PR,
+     report; a fix or revert goes through a PR. Then run `python3 $FOREMAN/batches.py next` for the remaining
+     batches.
+- **W5 End of wave.** Run `python3 $FOREMAN/batches.py next`: W5 may start when every batch of this wave is `bookkeep`, `done`, a `stop` leaving a PR open for the human (W4.2b, W4.4), a PR left open after an undrivable W4.3 surface check, or a W6-stuck `released` batch. Pull main; run `{{gate}}` and `post_merge_check`, each under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`; red: stop. Then ONE bookkeeping PR,
   the only PR that edits the backlog, the rules files and generated files, built in an isolated worktree (another
   session may be editing the main checkout; never `git add -A` there). When its diff has paths that aren't exempt
   (anything beyond the backlog, the rules files and `gate_exempt`), run `{{worktree_setup}}` in that worktree and
@@ -478,8 +481,11 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
   (fixing the exact sentences they quote) and NEW ROWS; turn each RETRO into a `feedback_*` memory (and a
   rules note when the lesson is general); run `graphify update .` if the repo uses it; include any diff the
   gate left behind. It goes through the same checks: fix real contradictions, and after one round defer
-  docs nits (a Critical/Important finding still blocks). Then run `python3 $FOREMAN/hooks.py forget <batch>` for each
-  of this wave's batches (it drops the hooks' records, never the batch state the report table reads).
+  docs nits (a Critical/Important finding still blocks). Once the bookkeeping PR is open, run
+  `python3 $FOREMAN/batches.py stamp <batch> booked` for each `merged`, `closed` or `parked` batch of this
+  wave and `python3 $FOREMAN/hooks.py forget <batch>` for each of this wave's batches (`forget` drops the
+  hooks' records, never the batch state the report table reads). List the batches left open (W4.2b, W4.3,
+  W4.4, W6) in the run report.
   - **Parked batches.** Write one report per parked batch,
     `{"pr": 0, "append": [{"id": <row>, "note": "spec parked (<reason>): <spec path> — <open findings or question>"}]}`,
     and feed it to `bookkeeping_tool` with the others. `<reason>` is the park reason as the tables spell it
@@ -503,7 +509,8 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
   waves' pools (W2's parked-row rule covers later invocations). When the run stops, run
   `python3 $FOREMAN/hooks.py run-end` last, and only after every worker has reported or been stopped (`stopping`,
   then TaskStop): ending the run while a background worker still runs turns off the run-only hooks that guard it.
-  - **Run report.** At the stop, run `python3 $FOREMAN/batches.py table report` and paste its whole output as text
+  - **Run report.** At the stop, run `python3 $FOREMAN/batches.py reconcile` first (so merged and closed PRs are
+    recorded), then run `python3 $FOREMAN/batches.py table report` and paste its whole output as text
     in the final report as the spec-phase table: one row per batch with the spec wall-clock, the rounds, the reviewer that
     landed (or the fall-through, or "no cross-model review"), the degraded flag, the reviewer model, the status
     and park reason, and the review rounds after the PR opened. The last column is the measure: follow-up rounds

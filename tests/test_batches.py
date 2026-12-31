@@ -110,8 +110,17 @@ class CommandTest(Base):
         self.assertEqual([k for k, _ in b['stamps']], ['sent'])
         self.assertEqual([(t['kind'], t['id'], t['verdict'], t['live']) for t in b['tasks']],
                          [('worker', 'fw-' + self.b1, False, True), ('reviewer', 'agent-7f3', True, False)])
-        self.assertEqual(b['rounds'], [{'r': 1, 'sha': SHA1, 'entry': 2, 'fallthrough': ['codex:quota'],
-                                        'explore': 'revise', 'crit': 0, 'imp': 2, 'minor': 1}])
+        self.assertNotIn('done_at', b['tasks'][0])
+        self.assertIsInstance(b['tasks'][1].get('done_at'), (int, float))
+        self.assertGreaterEqual(b['tasks'][1]['done_at'], b['tasks'][1]['added'])
+        first_done_at = b['tasks'][1]['done_at']
+        self.ok('task', self.b1, 'done', 'agent-7f3')
+        self.assertEqual(self.show(self.b1)['tasks'][1]['done_at'], first_done_at)
+        self.assertEqual(len(b['rounds']), 1)
+        self.assertIsInstance(b['rounds'][0].get('at'), (int, float))
+        self.assertEqual({k: v for k, v in b['rounds'][0].items() if k != 'at'},
+                         {'r': 1, 'sha': SHA1, 'entry': 2, 'fallthrough': ['codex:quota'],
+                          'explore': 'revise', 'crit': 0, 'imp': 2, 'minor': 1})
         self.assertEqual(b['degraded'], 'yes')   # entry 2 isn't the first eligible entry
         self.assertGreaterEqual(b['remaining'], 60 * 60 - 5)
         listing = self.ok('show')
@@ -186,10 +195,118 @@ class CommandTest(Base):
         b = self.show(self.b1)
         self.assertEqual((b['status'], b['reason'], b['stamps'][-1][0]), ('parked', 'no-pass', 'ended'))
 
+        # `next` uses the bump/verified_sha lifecycle
+    def test_bump_pr_rounds_clears_verified_sha_and_set_pr_does_not_restore(self):
+        self.ok('set', self.b1, 'status=pr', 'pr=42')
+        b0 = self.show(self.b1)
+        self.assertIsInstance(b0.get('pr_at'), (int, float))
+        self.ok('set', self.b1, 'verified_sha=' + SHA1)
+        b1 = self.show(self.b1)
+        self.assertEqual(b1['verified_sha'], SHA1)
+        self.assertIsInstance(b1.get('verified_at'), (int, float))
+        self.assertIn('  audit: ', self.ok('next', self.b1))
+        # bump pr_rounds (findings sent back) clears verified_sha -> next goes back to verify
+        self.ok('bump', self.b1, 'pr_rounds')
+        b2 = self.show(self.b1)
+        self.assertEqual(b2['pr_rounds'], 1)
+        self.assertNotIn('verified_sha', b2)
+        self.assertNotIn('verified_at', b2)
+        self.assertIn('  verify: ', self.ok('next', self.b1))
+        # setting status=pr again does not restore verified_sha
+        self.ok('set', self.b1, 'status=pr', 'pr=42')
+        b3 = self.show(self.b1)
+        self.assertNotIn('verified_sha', b3)
+        self.assertIn('  verify: ', self.ok('next', self.b1))
+
     def test_status_pr_needs_a_pr_number(self):
         self.assertIn('status=pr needs pr=<n> in the same call', self.refused('set', self.b1, 'status=pr'))
         self.ok('set', self.b1, 'status=pr', 'pr=12')
         self.assertEqual(batches.status_cell(self.show(self.b1)), 'PR #12')
+
+    def test_merged_and_closed_statuses(self):
+        self.assertIn('status=merged needs pr=<n>', self.refused('set', self.b1, 'status=merged'))
+        self.assertIn('status=closed needs pr=<n>', self.refused('set', self.b1, 'status=closed'))
+        self.ok('set', self.b1, 'status=merged', 'pr=713')
+        b1 = self.show(self.b1)
+        self.assertEqual((b1['status'], b1['pr'], batches.status_cell(b1)), ('merged', 713, 'PR #713 merged'))
+        self.assertEqual(b1['stamps'], [])   # merged adds no `ended` stamp
+        self.ok('set', self.b2, 'status=closed', 'pr=714')
+        b2 = self.show(self.b2)
+        self.assertEqual((b2['status'], b2['pr'], batches.status_cell(b2)), ('closed', 714, 'PR #714 closed'))
+        self.assertEqual(b2['stamps'], [])   # closed adds no `ended` stamp
+        # from `pr`, pr is already recorded so status=merged works without repeating pr=
+        b3 = name_at(self.t0 + 120, 'w1c')
+        self.ok('set', b3, 'status=pr', 'pr=715')
+        self.ok('set', b3, 'status=merged')
+        self.assertEqual((self.show(b3)['status'], self.show(b3)['pr']), ('merged', 715))
+        self.assertEqual(self.show(b3)['stamps'], [])
+        # both render in show and report tables
+        self.assertIn('PR #713 merged', self.ok('show'))
+        self.assertIn('PR #714 closed', self.ok('show'))
+        report = self.ok('table', 'report')
+        self.assertIn('| PR #713 merged | 0 |', report)
+        self.assertIn('| PR #714 closed | 0 |', report)
+
+    def test_booked_stamp_refusals_acceptance_and_invariance(self):
+        # refused before batch exists (spec) and for non-terminal statuses
+        self.assertIn('stamp booked needs', self.refused('stamp', self.b1, 'booked'))
+        self.assertFalse(os.path.exists(self.file(self.b1)))
+        for st, extra in (
+            ('spec', ()),
+            ('review', ()),
+            ('pr', ('pr=12',)),
+        ):
+            self.ok('set', self.b1, f'status={st}', *extra)
+            self.assertIn('stamp booked needs', self.refused('stamp', self.b1, 'booked'), st)
+        self.round_at(self.b1, SHA1)
+        self.ok('set', self.b1, 'status=passed', 'reviewed_sha=' + SHA1)
+        self.assertIn('stamp booked needs', self.refused('stamp', self.b1, 'booked'))
+        self.ok('set', self.b1, 'status=released', 'released_sha=' + SHA1)
+        self.assertIn('stamp booked needs', self.refused('stamp', self.b1, 'booked'))
+        # accepted for merged, closed, and parked
+        b_m = name_at(self.t0 + 120, 'w1a')
+        b_c = name_at(self.t0 + 120, 'w1b')
+        b_p = name_at(self.t0 + 120, 'w1c')
+        self.ok('set', b_m, 'status=merged', 'pr=713')
+        self.ok('set', b_c, 'status=closed', 'pr=714')
+        self.ok('set', b_p, 'status=parked', 'reason=no-pass')
+        # booked must not affect checkpoint or report tables (text or id)
+        store = self.store()
+        wave = batches.wave_of(b_m)
+        before_cp = batches.render_checkpoint(store, wave, store.batches())
+        before_rp = batches.render_report(store, store.batches())
+        for b in (b_m, b_c, b_p):
+            self.ok('stamp', b, 'booked')
+            self.assertIn('booked', [k for k, _ in self.show(b)['stamps']])
+        after_cp = batches.render_checkpoint(store, wave, store.batches())
+        after_rp = batches.render_report(store, store.batches())
+        self.assertEqual(before_cp, after_cp)
+        self.assertEqual(before_rp, after_rp)
+
+    def test_task_add_reviewer_replaces_marker(self):
+        self.ok('task', self.b1, 'add', 'worker', 'fw-' + self.b1)
+        self.ok('task', self.b1, 'add', 'reviewer', 'rev-1')
+        self.ok('task', self.b1, 'done', 'rev-1')
+        self.ok('task', self.b1, 'add', 'reviewer', 'rev-2', 'replaces=rev-1')
+        # idempotent re-add while live
+        self.ok('task', self.b1, 'add', 'reviewer', 'rev-2', 'replaces=rev-1')
+        revs = [t for t in self.show(self.b1)['tasks'] if t['kind'] == 'reviewer']
+        self.assertEqual(len(revs), 2)
+        self.assertNotIn('replaces', revs[0])
+        self.assertEqual((revs[1]['id'], revs[1].get('replaces'), revs[1]['live']), ('rev-2', 'rev-1', True))
+        # refusals: unknown target, non-reviewer target, self-replace, bad id
+        self.assertIn('no reviewer task', self.refused('task', self.b1, 'add', 'reviewer', 'rev-3', 'replaces=missing'))
+        self.assertIn('no reviewer task', self.refused('task', self.b1, 'add', 'reviewer', 'rev-3',
+                                                       'replaces=fw-' + self.b1))
+        self.assertIn('replace itself', self.refused('task', self.b1, 'add', 'reviewer', 'rev-1', 'replaces=rev-1'))
+        self.assertIn('bad value for replaces', self.refused('task', self.b1, 'add', 'reviewer', 'rev-3', 'replaces='))
+        self.assertIn('bad value for replaces',
+                      self.refused('task', self.b1, 'add', 'reviewer', 'rev-3', 'replaces=bad id'))
+        # usage errors: replaces on non-reviewer kind or unknown extra arg
+        self.assertEqual(self.run_cli('task', self.b1, 'add', 'worker', 'fw-2', 'replaces=fw-' + self.b1,
+                                      '--session', 'S1').returncode, 2)
+        self.assertEqual(self.run_cli('task', self.b1, 'add', 'reviewer', 'rev-3', 'other=rev-1',
+                                      '--session', 'S1').returncode, 2)
 
     def test_a_trailing_newline_is_refused(self):
         self.assertIn('bad value for rows', self.refused('set', self.b1, 'rows=IB-1\n'))
@@ -330,6 +447,20 @@ class WorkerTimeTest(unittest.TestCase):
         b['stamps'].append(['ended', 10060])   # parking ends the open interval
         self.assertEqual(batches.worker_time(b, now=99999), 300 + 100 + 50 + 60)
 
+    def test_booked_does_not_affect_worker_time_spec_clock_or_comment_round(self):
+        stamps = [['sent', 1000], ['spec_ready', 1600], ['passed', 1700], ['comment_sent', 2000]]
+        b_cr = {'stamps': list(stamps)}
+        b_cr_booked = {'stamps': list(stamps) + [['booked', 2500]]}
+        self.assertEqual(batches.worker_time(b_cr, now=3000), batches.worker_time(b_cr_booked, now=3000))
+        self.assertTrue(batches.in_comment_round(b_cr_booked))
+        # open sent interval + ended spec wall-clock
+        b_open = {'stamps': [['sent', 1000], ['booked', 1500]]}
+        self.assertEqual(batches.worker_time(b_open, now=2000), 1000)
+        b_done = {'stamps': [['sent', 1000], ['ended', 4600]]}
+        b_done_booked = {'stamps': [['sent', 1000], ['ended', 4600], ['booked', 9000]]}
+        self.assertEqual(batches.wall_clock(b_done), batches.wall_clock(b_done_booked))
+        self.assertEqual(batches.wall_clock(b_done_booked), '1h00m')
+
 
 class ScopeTest(Base):
     def test_run_scope(self):
@@ -450,6 +581,1025 @@ class DegradedTest(Base):
         self.assertEqual(first, 1)
         first = self.first('---\ngate: x\n---\n')   # an empty chain is always degraded
         self.assertEqual((first, batches.degraded({}, first)), (None, 'yes'))
+
+
+class ReconcileTest(Base):
+    """batches.py reconcile against a fake `gh` on PATH (no network, no real gh)."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.tmp, 'bin')
+        os.makedirs(self.bin, exist_ok=True)
+        self.gh_log = os.path.join(self.tmp, 'gh.log')
+        self.env = dict(self.env, PATH=self.bin + os.pathsep + self.env['PATH'], FAKE_GH_LOG=self.gh_log)
+
+    def set_gh(self, body):
+        path = os.path.join(self.bin, 'gh')
+        write(path, '#!/bin/sh\necho "$@" >> "$FAKE_GH_LOG"\n' + body + '\n')
+        os.chmod(path, 0o755)
+
+    def iso_at(self, t):
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+
+    def gh_calls(self):
+        if not os.path.exists(self.gh_log):
+            return []
+        with open(self.gh_log) as f:
+            return f.read().splitlines()
+
+    def test_open_merged_closed_by_branch_and_by_pr_and_skips_others(self):
+        after = self.iso_at(self.t0 + 600)
+        b_open = name_at(self.t0 + 120, 'w1a')
+        b_merged = name_at(self.t0 + 120, 'w1b')
+        b_closed = name_at(self.t0 + 120, 'w1c')
+        b_pr = name_at(self.t0 + 120, 'w1d')
+        b_spec = name_at(self.t0 + 120, 'w1e')
+        self.put(b_open, status='released', branch='feat-open')
+        self.put(b_merged, status='released', branch='feat-merged')
+        self.put(b_closed, status='released', branch='feat-closed')
+        self.put(b_pr, status='pr', pr=713, branch='feat-pr')
+        self.put(b_spec, status='spec', branch='feat-spec')
+        self.set_gh(f'''
+case "$1 $2 $3 $4" in
+  "pr list --head feat-open") echo '[{{"number":101,"state":"OPEN","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+  "pr list --head feat-merged") echo '[{{"number":102,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+  "pr list --head feat-closed") echo '[{{"number":103,"state":"CLOSED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+  "pr view 713 --json") echo '{{"number":713,"state":"MERGED","headRefName":"feat-pr","headRefOid":"{SHA1}"}}' ;;
+  *) echo "unexpected: $@" >&2; exit 2 ;;
+esac''')
+        p = self.run_cli('reconcile', '--session', 'S1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = p.stdout.splitlines()
+        self.assertEqual(len(lines), 4, lines)
+        self.assertIn(f'{b_open}  released -> pr  PR #101', lines)
+        self.assertIn(f'{b_merged}  released -> merged  PR #102', lines)
+        self.assertIn(f'{b_closed}  released -> closed  PR #103', lines)
+        self.assertIn(f'{b_pr}  pr -> merged  PR #713', lines)
+        self.assertEqual((self.show(b_open)['status'], self.show(b_open)['pr']), ('pr', 101))
+        self.assertIsInstance(self.show(b_open).get('pr_at'), (int, float))
+        self.assertEqual((self.show(b_merged)['status'], self.show(b_merged)['pr']), ('merged', 102))
+        self.assertEqual((self.show(b_closed)['status'], self.show(b_closed)['pr']), ('closed', 103))
+        self.assertEqual((self.show(b_pr)['status'], self.show(b_pr)['pr']), ('merged', 713))
+        self.assertEqual(self.show(b_merged)['stamps'], [])   # reconcile adds no ended stamp
+        self.assertEqual(self.show(b_spec)['status'], 'spec')
+        # exact gh flags used: pr view for recorded pr, pr list for branch, never for spec
+        calls = self.gh_calls()
+        self.assertIn('pr view 713 --json number,state,headRefName,headRefOid', calls)
+        self.assertIn('pr list --head feat-open --state all --json number,state,createdAt,headRefOid,isCrossRepository', calls)
+        self.assertFalse(any('feat-spec' in c for c in calls))
+
+    def test_idempotent_second_run(self):
+        after = self.iso_at(self.t0 + 600)
+        self.put(self.b1, status='released', branch='feat-a')
+        self.put(self.b2, status='released', branch='feat-b')
+        self.set_gh(f'''
+case "$1 $2 $3 $4" in
+  "pr list --head feat-a") echo '[{{"number":10,"state":"OPEN","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+  "pr list --head feat-b") echo '[{{"number":11,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+  "pr view 10 --json") echo '{{"number":10,"state":"OPEN","headRefName":"feat-a","headRefOid":"{SHA1}"}}' ;;
+  *) exit 2 ;;
+esac''')
+        self.assertEqual(self.run_cli('reconcile', '--session', 'S1').returncode, 0)
+        p2 = self.run_cli('reconcile', '--session', 'S1')
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn(self.b1, p2.stdout)
+        self.assertNotIn('->', p2.stdout)
+        self.assertNotIn(self.b2, p2.stdout)   # merged is skipped on the second run
+        self.assertEqual((self.show(self.b1)['status'], self.show(self.b2)['status']), ('pr', 'merged'))
+
+    def test_none_several_cross_repo_older_and_no_branch(self):
+        after = self.iso_at(self.t0 + 600)
+        before = self.iso_at(self.t0 - 3600)   # older than batch name time
+        b_none = name_at(self.t0 + 120, 'w1a')
+        b_many = name_at(self.t0 + 120, 'w1b')
+        b_filt = name_at(self.t0 + 120, 'w1c')
+        b_bare = name_at(self.t0 + 120, 'w1d')
+        self.put(b_none, status='released', branch='feat-none')
+        self.put(b_many, status='released', branch='feat-many')
+        self.put(b_filt, status='released', branch='feat-filt')
+        self.put(b_bare, status='released')
+        self.set_gh(f'''
+case "$4" in
+  feat-none) echo '[]' ;;
+  feat-many) echo '[{{"number":20,"state":"OPEN","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}},{{"number":21,"state":"CLOSED","createdAt":"{after}","headRefOid":"{SHA2}","isCrossRepository":false}}]' ;;
+  feat-filt) echo '[{{"number":30,"state":"MERGED","createdAt":"{before}","headRefOid":"{SHA1}","isCrossRepository":false}},{{"number":31,"state":"OPEN","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":true}},{{"number":32,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA2}","isCrossRepository":false}}]' ;;
+  *) exit 2 ;;
+esac''')
+        p = self.run_cli('reconcile', '--session', 'S1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        by_b = {l.split()[0]: l for l in p.stdout.splitlines()}
+        self.assertIn('no PR', by_b[b_none])
+        self.assertIn('ambiguous', by_b[b_many])
+        self.assertIn('#20', by_b[b_many])
+        self.assertIn('#21', by_b[b_many])
+        self.assertIn('released -> merged  PR #32', by_b[b_filt])   # dropped older #30 and cross-repo #31
+        self.assertIn('no branch', by_b[b_bare].lower())
+        self.assertEqual(self.show(b_none)['status'], 'released')
+        self.assertEqual(self.show(b_many)['status'], 'released')
+        self.assertEqual((self.show(b_filt)['status'], self.show(b_filt)['pr']), ('merged', 32))
+        self.assertEqual(self.show(b_bare)['status'], 'released')
+
+    def test_gh_failure_bad_json_and_timeout_leave_unchanged_and_exit_1_after_others(self):
+        after = self.iso_at(self.t0 + 600)
+        b_fail = name_at(self.t0 + 120, 'w1a')
+        b_bad = name_at(self.t0 + 120, 'w1b')
+        b_slow = name_at(self.t0 + 120, 'w1c')
+        b_ok = name_at(self.t0 + 120, 'w1d')
+        self.put(b_fail, status='released', branch='feat-fail')
+        self.put(b_bad, status='released', branch='feat-bad')
+        self.put(b_slow, status='released', branch='feat-slow')
+        self.put(b_ok, status='released', branch='feat-ok')
+        self.set_gh(f'''
+case "$4" in
+  feat-fail) echo "auth error" >&2; exit 1 ;;
+  feat-bad) echo "not json" ;;
+  feat-slow) sleep 5 ;;
+  feat-ok) echo '[{{"number":40,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+esac''')
+        env = dict(self.env, FOREMAN_GH_TIMEOUT='0.4')
+        p = self.run_cli('reconcile', '--session', 'S1', env=env)
+        self.assertEqual(p.returncode, 1)
+        for name in (b_fail, b_bad, b_slow):
+            self.assertIn(name, p.stderr)
+            self.assertNotIn('no PR', p.stdout)
+            self.assertEqual(self.show(name)['status'], 'released')
+        # other batches still reconciled despite earlier failures
+        self.assertIn(f'{b_ok}  released -> merged  PR #40', p.stdout)
+        self.assertEqual((self.show(b_ok)['status'], self.show(b_ok)['pr']), ('merged', 40))
+
+    def test_dry_run_single_batch_and_all_sessions(self):
+        after = self.iso_at(self.t0 + 600)
+        old = name_at(self.t0 - 7200, 'w1a')
+        other = name_at(self.t0 - 7200, 'w1b')
+        self.put(self.b1, status='released', branch='feat-1')
+        self.put(self.b2, status='released', branch='feat-2')
+        self.put(old, status='released', branch='feat-old')
+        self.put(other, sid='S2', status='released', branch='feat-s2')
+        self.set_gh(f'''
+case "$4" in
+  feat-1) echo '[{{"number":51,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+  feat-2) echo '[{{"number":52,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+  feat-old) echo '[{{"number":53,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+  feat-s2) echo '[{{"number":54,"state":"CLOSED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+esac''')
+        # --dry-run writes nothing and says `would`
+        p = self.run_cli('reconcile', '--dry-run', '--session', 'S1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('would', p.stdout)
+        self.assertIn(self.b1, p.stdout)
+        self.assertIn(self.b2, p.stdout)
+        self.assertNotIn(old, p.stdout)   # outside current run scope
+        self.assertEqual(self.show(self.b1)['status'], 'released')
+        # single batch covers only that one
+        p = self.run_cli('reconcile', self.b1, '--session', 'S1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((self.show(self.b1)['status'], self.show(self.b2)['status']), ('merged', 'released'))
+        # --all covers every session and earlier runs of this repo
+        p = self.run_cli('reconcile', '--all', '--session', 'S1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.show(self.b2)['status'], 'merged')
+        self.assertEqual(state.read_json(self.file(old, sid='S1'))['status'], 'merged')
+        self.assertEqual(state.read_json(self.file(other, sid='S2'))['status'], 'closed')
+
+    def test_status_changed_meanwhile_does_not_overwrite_and_gh_runs_unlocked(self):
+        after = self.iso_at(self.t0 + 600)
+        self.put(self.b1, status='released', branch='feat-race')
+        # while gh is running, acquire the store lock via batches.py set (proves gh runs outside the lock!)
+        # and change status to parked so reconcile must not clobber it
+        self.set_gh(f'''
+"{sys.executable}" "{BATCHES}" set {self.b1} status=parked reason=worker-stuck --session S1 || exit 9
+echo '[{{"number":60,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]'
+''')
+        p = self.run_cli('reconcile', self.b1, '--session', 'S1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.show(self.b1)['status'], 'parked')
+        self.assertIn('changed, skipped', p.stdout.lower())
+
+    def test_pr_or_branch_changed_meanwhile_does_not_overwrite(self):
+        after = self.iso_at(self.t0 + 600)
+        # 1. status stays `pr`, but `pr` changes while gh pr view runs -> write nothing, report changed, skipped
+        self.put(self.b1, status='pr', pr=42, branch='feat-pr')
+        self.set_gh(f'''
+"{sys.executable}" "{BATCHES}" set {self.b1} status=pr pr=99 --session S1 || exit 9
+echo '{{"number":42,"state":"CLOSED","headRefName":"feat-pr","headRefOid":"{SHA1}"}}'
+''')
+        p1 = self.run_cli('reconcile', self.b1, '--session', 'S1')
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        b1 = self.show(self.b1)
+        self.assertEqual((b1['status'], b1['pr']), ('pr', 99))
+        self.assertIn('changed, skipped', p1.stdout.lower())
+        # 2. status stays `released`, `pr` stays unset, but `branch` used for lookup changes -> write nothing
+        self.put(self.b2, status='released', branch='feat-old')
+        self.set_gh(f'''
+"{sys.executable}" "{BATCHES}" set {self.b2} branch=feat-new --session S1 || exit 9
+echo '[{{"number":61,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]'
+''')
+        p2 = self.run_cli('reconcile', self.b2, '--session', 'S1')
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        b2 = self.show(self.b2)
+        self.assertEqual((b2['status'], b2['branch'], b2.get('pr')), ('released', 'feat-new', None))
+        self.assertIn('changed, skipped', p2.stdout.lower())
+
+    def test_reconcile_usage_and_missing_batch(self):
+        self.assertEqual(self.run_cli('reconcile', self.b1, '--all', '--session', 'S1').returncode, 2)
+        self.assertEqual(self.run_cli('reconcile', '--bogus', '--session', 'S1').returncode, 2)
+        self.assertEqual(self.run_cli('reconcile', self.b1, self.b2, '--session', 'S1').returncode, 2)
+        self.assertIn('no batch', self.refused('reconcile', 'missing-batch'))
+
+
+class NextStepTest(unittest.TestCase):
+    """Every branch of the pure function batches.next_step(b, limits, now)."""
+    LIMITS = {'spec_review_rounds': 3, 'spec_phase_timeout': 60, 'parallel_worker_timeout': 90, 'auto': False}
+    B = '20261004-0930-w1a'
+
+    def rec(self, **kw):
+        return dict(batches.new_batch(self.B), **kw)
+
+    def step(self, b, now=10_000, **limits):
+        lim = dict(self.LIMITS, **limits)
+        action, why, cmd = batches.next_step(b, lim, now)
+        self.assertNotIn('pr merge', cmd)
+        self.assertNotIn('gt merge', cmd)
+        return action, why, cmd
+
+    def test_spec_never_sent_finishes_launch(self):
+        action, why, cmd = self.step(self.rec(status='spec'))
+        self.assertEqual(action, 'launch')
+        self.assertIn('stamp', cmd)
+        self.assertIn(self.B, cmd)
+
+    def test_worker_working_wait_and_timed_out(self):
+        b = self.rec(status='spec', stamps=[['sent', 1000]])
+        action, why, cmd = self.step(b, now=1000 + 30 * 60)
+        self.assertEqual((action, cmd), ('wait', ''))
+        self.assertIn('30m', why)
+        action, why, cmd = self.step(b, now=1000 + 60 * 60)
+        self.assertEqual(action, 'park')
+        self.assertIn('status=parked reason=timed-out', cmd)
+
+    def test_spec_ready_no_round_at_sha_runs_prechecks_and_round_r(self):
+        b = self.rec(status='spec', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]])
+        action, why, cmd = self.step(b, now=1600)
+        self.assertEqual(action, 'review')
+        self.assertIn('round 1', why)
+        self.assertIn(f'set {self.B} status=review', cmd)
+        # round 1 was at SHA1; new SPEC READY is at SHA2 -> round 2
+        b2 = self.rec(status='review', sha=SHA2, stamps=[['sent', 1000], ['spec_ready', 1500], ['sent', 1600],
+                      ['spec_ready', 2000]],
+                      rounds=[{'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'revise', 'crit': 0, 'imp': 1, 'minor': 0}])
+        action, why, cmd = self.step(b2, now=2100)
+        self.assertEqual(action, 'review')
+        self.assertIn('round 2', why)
+
+    def test_live_chain_or_reviewer_waits_and_over_20m_redispatches_once(self):
+        base = self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]])
+        # live chain -> wait
+        b_chain = dict(base, tasks=[{'kind': 'chain', 'id': 'bg1', 'added': 1600, 'verdict': False, 'live': True}])
+        action, why, cmd = self.step(b_chain, now=1600 + 25 * 60)
+        self.assertEqual((action, cmd), ('wait', ''))
+        self.assertIn('chain:bg1', why)
+        # live reviewer under 20 min -> wait
+        b_rev = dict(base, tasks=[{'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': False, 'live': True}])
+        self.assertEqual(self.step(b_rev, now=1600 + 1199)[0], 'wait')
+        # live reviewer >= 20 min without verdict -> re-dispatch once
+        action, why, cmd = self.step(b_rev, now=1600 + 1200)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('ag1', why)
+        self.assertIn(f'task {self.B} done ag1', cmd)
+        # live reviewer already has verdict -> stop task
+        b_done = dict(base, tasks=[{'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': True, 'live': True}])
+        action, _, cmd = self.step(b_done, now=1600 + 1300)
+        self.assertEqual(action, 'stop-task')
+        self.assertIn(f'task {self.B} done ag1', cmd)
+        # already re-dispatched once in this round and 2nd reviewer also >20m -> 1st failed round doesn't count
+        b_twice = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag2', 'added': 2900, 'verdict': False, 'live': True},
+        ])
+        action, _, cmd = self.step(b_twice, now=2900 + 1200)
+        self.assertEqual(action, 'record-failed-round')
+        self.assertIn('explore=none', cmd)
+        # second round that produces no verdict -> park review-failed
+        b_twice_2 = dict(b_twice, rounds=[{'r': 1, 'sha': SHA1, 'entry': 0, 'fallthrough': [], 'explore': 'none',
+                                           'crit': 0, 'imp': 0, 'minor': 0}])
+        action, _, cmd = self.step(b_twice_2, now=2900 + 1200)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=review-failed', cmd)
+
+    def test_last_round_at_sha_pass_revise_and_no_pass(self):
+        base = self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]])
+        # pass: explore=pass, crit=imp=0
+        b_pass = dict(base, rounds=[{'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'pass',
+                                     'crit': 0, 'imp': 0, 'minor': 2}])
+        action, _, cmd = self.step(b_pass, now=2000)
+        self.assertEqual(action, 'pass')
+        self.assertIn(f'set {self.B} status=passed reviewed_sha={SHA1}', cmd)
+        # not a pass (explore=revise or crit/imp > 0) with rounds remaining -> revise
+        for r in ({'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'revise', 'crit': 0, 'imp': 1, 'minor': 0},
+                  {'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'pass', 'crit': 1, 'imp': 0, 'minor': 0}):
+            action, _, cmd = self.step(dict(base, rounds=[r]), now=2000)
+            self.assertEqual(action, 'revise')
+            self.assertIn(f'stamp {self.B} sent', cmd)
+        # rounds used up -> park no-pass
+        three = [{'r': i, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'revise', 'crit': 0, 'imp': 1, 'minor': 0}
+                 for i in (1, 2, 3)]
+        action, _, cmd = self.step(dict(base, rounds=three), now=2000)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=no-pass', cmd)
+        # a round with explore=none does NOT count toward spec_review_rounds
+        two_plus_none = [
+            {'r': 1, 'sha': SHA1, 'entry': 0, 'fallthrough': [], 'explore': 'none', 'crit': 0, 'imp': 0, 'minor': 0},
+            {'r': 2, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'revise', 'crit': 0, 'imp': 1, 'minor': 0},
+            {'r': 3, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'revise', 'crit': 0, 'imp': 1, 'minor': 0},
+        ]
+        self.assertEqual(self.step(dict(base, rounds=two_plus_none), now=2000)[0], 'revise')
+        # 2 explore=none rounds -> park review-failed
+        two_none = [{'r': i, 'sha': SHA1, 'entry': 0, 'fallthrough': [], 'explore': 'none', 'crit': 0, 'imp': 0, 'minor': 0}
+                    for i in (1, 2)]
+        action, _, cmd = self.step(dict(base, rounds=two_none), now=2000)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=review-failed', cmd)
+
+    def test_comment_round_exempt_from_both_bounds_and_parks_comment_failed(self):
+        # already used 60m worker time AND 3 review rounds before comment_sent
+        three = [{'r': i, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'pass' if i == 3 else 'revise',
+                  'crit': 0, 'imp': 0 if i == 3 else 1, 'minor': 0} for i in (1, 2, 3)]
+        working = self.rec(status='review', sha=SHA1, rounds=three,
+                           stamps=[['sent', 1000], ['spec_ready', 1000 + 60 * 60], ['passed', 5000],
+                                   ['comment_sent', 6000]])
+        # exempt from spec_phase_timeout (60m already spent): waits up to parallel_worker_timeout (90m)
+        action, _, cmd = self.step(working, now=6000 + 80 * 60)
+        self.assertEqual((action, cmd), ('wait', ''))
+        # exceeds parallel_worker_timeout -> parks comment-failed
+        action, _, cmd = self.step(working, now=6000 + 90 * 60)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=comment-failed', cmd)
+        # comment round passes on round 4 (exempt from spec_review_rounds=3) -> pass
+        passed_cr = dict(working, sha=SHA2, stamps=working['stamps'] + [['spec_ready', 7000]],
+                         rounds=three + [{'r': 4, 'sha': SHA2, 'entry': 1, 'fallthrough': [], 'explore': 'pass',
+                                          'crit': 0, 'imp': 0, 'minor': 0}])
+        action, _, cmd = self.step(passed_cr, now=7100)
+        self.assertEqual(action, 'pass')
+        self.assertIn(f'set {self.B} status=passed reviewed_sha={SHA2}', cmd)
+        # comment round fails on round 4 -> parks comment-failed (not no-pass)
+        failed_cr = dict(working, sha=SHA2, stamps=working['stamps'] + [['spec_ready', 7000]],
+                         rounds=three + [{'r': 4, 'sha': SHA2, 'entry': 1, 'fallthrough': [], 'explore': 'revise',
+                                          'crit': 0, 'imp': 1, 'minor': 0}])
+        action, _, cmd = self.step(failed_cr, now=7100)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=comment-failed', cmd)
+
+    def test_comment_round_with_status_still_passed_follows_comment_round_rules(self):
+        # status is still `passed` (with reviewed_sha set) while a comment_sent stamp is open
+        three = [{'r': i, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'pass' if i == 3 else 'revise',
+                  'crit': 0, 'imp': 0 if i == 3 else 1, 'minor': 0} for i in (1, 2, 3)]
+        working = self.rec(status='passed', sha=SHA1, reviewed_sha=SHA1, rounds=three,
+                           stamps=[['sent', 1000], ['spec_ready', 1000 + 60 * 60], ['passed', 5000],
+                                   ['comment_sent', 6000]])
+        for auto in (False, True):
+            action, _, cmd = self.step(working, now=6000 + 80 * 60, auto=auto)
+            self.assertEqual((action, cmd), ('wait', ''), f'auto={auto}')
+            action, _, cmd = self.step(working, now=6000 + 90 * 60, auto=auto)
+            self.assertEqual(action, 'park', f'auto={auto}')
+            self.assertIn('reason=comment-failed', cmd)
+        # SPEC READY on a new SHA while status is still `passed` -> review (not checkpoint/release)
+        ready = dict(working, sha=SHA2, stamps=working['stamps'] + [['spec_ready', 7000]])
+        for auto in (False, True):
+            action, _, cmd = self.step(ready, now=7100, auto=auto)
+            self.assertEqual(action, 'review', f'auto={auto}')
+            self.assertIn(f'set {self.B} status=review', cmd)
+        # comment round passes -> pass command; fails -> park comment-failed
+        passed_cr = dict(ready, rounds=three + [{'r': 4, 'sha': SHA2, 'entry': 1, 'fallthrough': [],
+                                                'explore': 'pass', 'crit': 0, 'imp': 0, 'minor': 0}])
+        action, _, cmd = self.step(passed_cr, now=7100, auto=False)
+        self.assertEqual(action, 'pass')
+        self.assertIn(f'set {self.B} status=passed reviewed_sha={SHA2}', cmd)
+        failed_cr = dict(ready, rounds=three + [{'r': 4, 'sha': SHA2, 'entry': 1, 'fallthrough': [],
+                                                'explore': 'revise', 'crit': 0, 'imp': 1, 'minor': 0}])
+        action, _, cmd = self.step(failed_cr, now=7100, auto=True)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=comment-failed', cmd)
+        # once a later `passed` stamp closes the comment round, normal checkpoint/release resumes
+        closed_cr = dict(passed_cr, reviewed_sha=SHA2, stamps=passed_cr['stamps'] + [['passed', 7200]])
+        self.assertEqual(self.step(closed_cr, now=7300, auto=False)[0], 'checkpoint')
+        self.assertEqual(self.step(closed_cr, now=7300, auto=True)[0], 'release')
+
+    def test_comment_round_same_sha_does_not_reuse_original_pass(self):
+        # Fix 1: after comment_sent and a new SPEC READY at the SAME sha, only a round recorded AFTER comment_sent counts
+        orig = {'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'pass', 'crit': 0, 'imp': 0, 'minor': 0,
+                'at': 1550}
+        b = self.rec(status='review', sha=SHA1, rounds=[orig],
+                     stamps=[['sent', 1000], ['spec_ready', 1500], ['passed', 1600],
+                             ['comment_sent', 2000], ['spec_ready', 2500]])
+        action, _, cmd = self.step(b, now=2600)
+        self.assertEqual(action, 'review')
+        self.assertIn(f'set {self.B} status=review', cmd)
+        # also when status is still `passed` with comment_sent open at same sha
+        b_st_passed = dict(b, status='passed', reviewed_sha=SHA1)
+        self.assertEqual(self.step(b_st_passed, now=2600)[0], 'review')
+        # round recorded AFTER comment_sent at the same sha counts (pass -> pass, revise -> park comment-failed)
+        after_pass = dict(b, rounds=[orig, {'r': 2, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'pass',
+                                            'crit': 0, 'imp': 0, 'minor': 0, 'at': 2600}])
+        action, _, cmd = self.step(after_pass, now=2700)
+        self.assertEqual(action, 'pass')
+        self.assertIn(f'set {self.B} status=passed reviewed_sha={SHA1}', cmd)
+        after_fail = dict(b, rounds=[orig, {'r': 2, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'revise',
+                                            'crit': 0, 'imp': 1, 'minor': 0, 'at': 2600}])
+        action, _, cmd = self.step(after_fail, now=2700)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=comment-failed', cmd)
+        # old batch file without `at` on rounds still loads, falling back to the round-at-sha rule
+        old_orig = {'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'pass', 'crit': 0, 'imp': 0, 'minor': 0}
+        b_old_new_sha = dict(b, sha=SHA2, rounds=[old_orig])
+        self.assertEqual(self.step(b_old_new_sha, now=2600)[0], 'review')
+        b_old_same_sha = dict(b, sha=SHA1, rounds=[old_orig])
+        self.assertEqual(self.step(b_old_same_sha, now=2600)[0], 'pass')
+        # normal round with `at` before a later spec_ready at the same sha also does not reuse the earlier round
+        b_norm = self.rec(status='review', sha=SHA1,
+                          rounds=[{'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'revise',
+                                   'crit': 0, 'imp': 1, 'minor': 0, 'at': 1550}],
+                          stamps=[['sent', 1000], ['spec_ready', 1500], ['sent', 1700], ['spec_ready', 2000]])
+        self.assertEqual(self.step(b_norm, now=2100)[0], 'review')
+
+    def test_spec_ready_at_or_over_timeout_parks_before_review_but_keeps_pass(self):
+        # Fix 2: worker_time >= spec_phase_timeout at spec_ready, outside comment round, no round run/running -> park timed-out
+        timed = self.rec(status='spec', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1000 + 60 * 60]])
+        action, _, cmd = self.step(timed, now=1000 + 60 * 60 + 10)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=timed-out', cmd)
+        # a round currently running is not discarded by the clock -> wait
+        running = dict(timed, status='review',
+                       tasks=[{'kind': 'chain', 'id': 'bg1', 'added': 5000, 'verdict': False, 'live': True}])
+        self.assertEqual(self.step(running, now=5100)[0], 'wait')
+        # a pass already returned by a round is NOT discarded by the clock -> pass
+        passed = dict(timed, status='review',
+                      rounds=[{'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'pass',
+                               'crit': 0, 'imp': 0, 'minor': 0, 'at': 5000}])
+        action, _, cmd = self.step(passed, now=5100)
+        self.assertEqual(action, 'pass')
+        self.assertIn(f'set {self.B} status=passed reviewed_sha={SHA1}', cmd)
+        # a failed no-verdict round at timeout also parks timed-out instead of starting another round
+        no_verdict = dict(timed, status='review',
+                          rounds=[{'r': 1, 'sha': SHA1, 'entry': 0, 'fallthrough': [], 'explore': 'none',
+                                   'crit': 0, 'imp': 0, 'minor': 0, 'at': 5000}])
+        action, _, cmd = self.step(no_verdict, now=5100)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=timed-out', cmd)
+        # inside a comment round, spec_phase_timeout does not apply -> review
+        in_cr = self.rec(status='review', sha=SHA2,
+                         stamps=[['sent', 1000], ['spec_ready', 1000 + 60 * 60], ['passed', 5000],
+                                 ['comment_sent', 6000], ['spec_ready', 6500]])
+        self.assertEqual(self.step(in_cr, now=6600)[0], 'review')
+        # audit check: spec_ready outside comment round with spec_review_rounds already exhausted -> park no-pass
+        three = [{'r': i, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'revise',
+                  'crit': 0, 'imp': 1, 'minor': 0, 'at': 1500 + i * 10} for i in (1, 2, 3)]
+        over_rounds = self.rec(status='review', sha=SHA2, rounds=three,
+                               stamps=[['sent', 1000], ['spec_ready', 1200], ['sent', 2000], ['spec_ready', 2200]])
+        action, _, cmd = self.step(over_rounds, now=2300)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=no-pass', cmd)
+        # audit check: stopped during comment round past parallel_worker_timeout -> park comment-failed
+        cr_stopped = self.rec(status='review', sha=SHA1,
+                              stamps=[['sent', 1000], ['spec_ready', 1500], ['passed', 1600],
+                                      ['comment_sent', 2000], ['stopped', 2000 + 90 * 60]])
+        action, _, cmd = self.step(cr_stopped, now=2000 + 90 * 60 + 5)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=comment-failed', cmd)
+
+    def test_reviewer_redispatch_is_per_round_at_same_sha(self):
+        # Fix 3: a second round at the SAME sha gets its own re-dispatch (count failed reviewers only since max(spec_ready, last_round.at))
+        base = self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]],
+                        rounds=[{'r': 1, 'sha': SHA1, 'entry': 0, 'fallthrough': [], 'explore': 'none',
+                                 'crit': 0, 'imp': 0, 'minor': 0, 'at': 4150}])
+        r2_first = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag2', 'added': 2900, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag3', 'added': 4200, 'verdict': False, 'live': True},
+        ])
+        action, why, cmd = self.step(r2_first, now=4200 + 1200)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('ag3', why)
+        self.assertIn(f'task {self.B} done ag3', cmd)
+        # second reviewer in round 2 also timing out -> park review-failed (2nd round with no verdict)
+        r2_second = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag2', 'added': 2900, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag3', 'added': 4200, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag4', 'added': 5500, 'verdict': False, 'live': True},
+        ])
+        action, _, cmd = self.step(r2_second, now=5500 + 1200)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=review-failed', cmd)
+        # once ag4 is also marked done without verdict (no live reviewers), still parks review-failed
+        r2_both_done = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag2', 'added': 2900, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag3', 'added': 4200, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag4', 'added': 5500, 'verdict': False, 'live': False},
+        ])
+        action, _, cmd = self.step(r2_both_done, now=6800)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=review-failed', cmd)
+
+    def test_parallel_reviewers_have_independent_retries_and_never_loop(self):
+        # W3.5 step 2c: parallel reviewers each get their own single re-dispatch (never consuming another slot's)
+        base = self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]])
+        # 1. opus times out while sonnet is still under 20m -> redispatch opus (with replaces=opus hint)
+        t_both = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': True},
+            {'kind': 'reviewer', 'id': 'sonnet1', 'added': 1650, 'verdict': False, 'live': True},
+        ])
+        action, why, cmd = self.step(t_both, now=1600 + 1200)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('opus1', why)
+        self.assertIn('replaces=opus1', why)
+        self.assertIn(f'task {self.B} done opus1', cmd)
+        # 2. opus1 replaced by opus2 (replaces=opus1); then sonnet1 hits 20m -> sonnet1 STILL gets its 1 re-dispatch
+        t_sonnet_to = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'sonnet1', 'added': 1650, 'verdict': False, 'live': True},
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2810, 'verdict': False, 'live': True, 'replaces': 'opus1'},
+        ])
+        action, why, cmd = self.step(t_sonnet_to, now=1650 + 1200)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('sonnet1', why)
+        self.assertIn('replaces=sonnet1', why)
+        self.assertIn(f'task {self.B} done sonnet1', cmd)
+        # 3. even after BOTH opus1 and opus2 failed, sonnet1 still has its 1 re-dispatch
+        t_opus_exhausted = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'sonnet1', 'added': 1650, 'verdict': False, 'live': True},
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 1700, 'verdict': False, 'live': False, 'replaces': 'opus1'},
+        ])
+        action, why, cmd = self.step(t_opus_exhausted, now=1650 + 1200)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('sonnet1', why)
+        # 4. opus slot exhausted and sonnet1 died fast (not yet replaced, no live reviewers) -> redispatch sonnet1
+        t_sonnet_dead_once = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'sonnet1', 'added': 1650, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 1700, 'verdict': False, 'live': False, 'replaces': 'opus1'},
+        ])
+        action, why, _ = self.step(t_sonnet_dead_once, now=2000)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('sonnet1', why)
+        self.assertIn('replaces=sonnet1', why)
+        # 5. opus2 (re-dispatch) hits 20m while sonnet2 is STILL running -> stop-task opus2, do NOT re-dispatch or fail round
+        t_opus2_to_sonnet_live = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'sonnet1', 'added': 1650, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2810, 'verdict': False, 'live': True, 'replaces': 'opus1'},
+            {'kind': 'reviewer', 'id': 'sonnet2', 'added': 3500, 'verdict': False, 'live': True, 'replaces': 'sonnet1'},
+        ])
+        action, why, cmd = self.step(t_opus2_to_sonnet_live, now=2810 + 1200)
+        self.assertEqual(action, 'stop-task')
+        self.assertIn('opus2', why)
+        self.assertIn(f'task {self.B} done opus2', cmd)
+        # 6. opus2 hits 20m while sonnet already returned a verdict -> stop-task opus2 (never record failed round)
+        t_opus2_to_sonnet_verdict = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'sonnet1', 'added': 1650, 'verdict': True, 'live': False},
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2810, 'verdict': False, 'live': True, 'replaces': 'opus1'},
+        ])
+        action, why, cmd = self.step(t_opus2_to_sonnet_verdict, now=2810 + 1200)
+        self.assertEqual(action, 'stop-task')
+        self.assertIn(f'task {self.B} done opus2', cmd)
+        # 7. both slots exhaust their single retry (sonnet2 also hits 20m) -> record-failed-round / park review-failed / comment-failed
+        t_all_exhausted_live = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'sonnet1', 'added': 1650, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2810, 'verdict': False, 'live': False, 'replaces': 'opus1'},
+            {'kind': 'reviewer', 'id': 'sonnet2', 'added': 3500, 'verdict': False, 'live': True, 'replaces': 'sonnet1'},
+        ])
+        action, _, cmd = self.step(t_all_exhausted_live, now=3500 + 1200)
+        self.assertEqual(action, 'record-failed-round')
+        self.assertIn('explore=none', cmd)
+        # 2nd failed round -> park review-failed
+        t_all_exhausted_r2 = dict(t_all_exhausted_live,
+                                  rounds=[{'r': 1, 'sha': SHA1, 'entry': 0, 'fallthrough': [], 'explore': 'none',
+                                           'crit': 0, 'imp': 0, 'minor': 0, 'at': 1550}])
+        action, _, cmd = self.step(t_all_exhausted_r2, now=3500 + 1200)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=review-failed', cmd)
+        # comment round -> park comment-failed
+        t_all_exhausted_cr = dict(t_all_exhausted_live,
+                                  stamps=[['sent', 1000], ['spec_ready', 1200], ['passed', 1300],
+                                          ['comment_sent', 1400], ['spec_ready', 1500]])
+        action, _, cmd = self.step(t_all_exhausted_cr, now=3500 + 1200)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=comment-failed', cmd)
+        # all 4 marked done with no verdict -> record-failed-round
+        t_all_dead = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'sonnet1', 'added': 1650, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2810, 'verdict': False, 'live': False, 'replaces': 'opus1'},
+            {'kind': 'reviewer', 'id': 'sonnet2', 'added': 3500, 'verdict': False, 'live': False, 'replaces': 'sonnet1'},
+        ])
+        self.assertEqual(self.step(t_all_dead, now=5000)[0], 'record-failed-round')
+        # 8. N=3 parallel reviewers dispatched together: each slot gets 1 retry, then round fails
+        t_n3 = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'r1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'r2', 'added': 1601, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'r3', 'added': 1602, 'verdict': False, 'live': True},
+            {'kind': 'reviewer', 'id': 'r1b', 'added': 2810, 'verdict': False, 'live': False, 'replaces': 'r1'},
+            {'kind': 'reviewer', 'id': 'r2b', 'added': 2820, 'verdict': False, 'live': False, 'replaces': 'r2'},
+        ])
+        action, why, _ = self.step(t_n3, now=1602 + 1200)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('r3', why)
+        t_n3_done = dict(base, tasks=t_n3['tasks'][:-3] + [
+            {'kind': 'reviewer', 'id': 'r3', 'added': 1602, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'r1b', 'added': 2810, 'verdict': False, 'live': False, 'replaces': 'r1'},
+            {'kind': 'reviewer', 'id': 'r2b', 'added': 2820, 'verdict': False, 'live': False, 'replaces': 'r2'},
+            {'kind': 'reviewer', 'id': 'r3b', 'added': 4100, 'verdict': False, 'live': True, 'replaces': 'r3'},
+        ])
+        self.assertEqual(self.step(t_n3_done, now=4100 + 1200)[0], 'record-failed-round')
+        # 9. Never endless re-dispatch: chained replacement, forked replacement, or post-exhaustion root
+        for extra_tasks in (
+            # chained opus3 replaces opus2
+            [
+                {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': False},
+                {'kind': 'reviewer', 'id': 'opus2', 'added': 2810, 'verdict': False, 'live': False, 'replaces': 'opus1'},
+                {'kind': 'reviewer', 'id': 'opus3', 'added': 4020, 'verdict': False, 'live': True, 'replaces': 'opus2'},
+            ],
+            # forked opus3 also replaces opus1
+            [
+                {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': False},
+                {'kind': 'reviewer', 'id': 'opus2', 'added': 2810, 'verdict': False, 'live': False, 'replaces': 'opus1'},
+                {'kind': 'reviewer', 'id': 'opus3', 'added': 4020, 'verdict': False, 'live': True, 'replaces': 'opus1'},
+            ],
+            # brand-new unmarked root added AFTER opus1/opus2 already exhausted
+            [
+                {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'verdict': False, 'live': False},
+                {'kind': 'reviewer', 'id': 'opus2', 'added': 2810, 'verdict': False, 'live': False, 'replaces': 'opus1'},
+                {'kind': 'reviewer', 'id': 'rogue', 'added': 4020, 'verdict': False, 'live': True},
+            ],
+        ):
+            action, _, _ = self.step(dict(base, tasks=extra_tasks), now=4020 + 1200)
+            self.assertEqual(action, 'record-failed-round', extra_tasks)
+        # 10. Single reviewer WITH replaces= behaves identically to single reviewer without it
+        t_single_rep = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag2', 'added': 2900, 'verdict': False, 'live': True, 'replaces': 'ag1'},
+        ])
+        self.assertEqual(self.step(t_single_rep, now=2900 + 1200)[0], 'record-failed-round')
+
+    def test_parallel_reviewers_both_failed_before_redispatch_and_done_at_rules(self):
+        base = self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]])
+        # 1. Both parallel reviewers overlap and fail before ANY re-dispatch (no replaces links yet)
+        both_failed = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'done_at': 2000, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'sonnet1', 'added': 1605, 'done_at': 2010, 'verdict': False, 'live': False},
+        ])
+        action, why, _ = self.step(both_failed, now=2100)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('opus1', why)
+        self.assertIn('replaces=opus1', why)
+        # After replacing opus1 (while opus2 is live, and also if opus2 already failed) -> redispatch sonnet1
+        for opus2 in (
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2100, 'verdict': False, 'live': True, 'replaces': 'opus1'},
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2100, 'done_at': 2500, 'verdict': False, 'live': False,
+             'replaces': 'opus1'},
+        ):
+            action, why, _ = self.step(dict(base, tasks=both_failed['tasks'] + [opus2]), now=2600)
+            self.assertEqual(action, 'redispatch', opus2)
+            self.assertIn('sonnet1', why)
+            self.assertIn('replaces=sonnet1', why)
+        # Once both replacements fail -> record-failed-round (both live timeout and marked done)
+        both_replaced_live = dict(base, tasks=both_failed['tasks'] + [
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2100, 'done_at': 2500, 'verdict': False, 'live': False,
+             'replaces': 'opus1'},
+            {'kind': 'reviewer', 'id': 'sonnet2', 'added': 2600, 'verdict': False, 'live': True,
+             'replaces': 'sonnet1'},
+        ])
+        action, _, cmd = self.step(both_replaced_live, now=2600 + 1200)
+        self.assertEqual(action, 'record-failed-round')
+        self.assertIn('explore=none', cmd)
+        both_replaced_done = dict(base, tasks=both_failed['tasks'] + [
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2100, 'done_at': 2500, 'verdict': False, 'live': False,
+             'replaces': 'opus1'},
+            {'kind': 'reviewer', 'id': 'sonnet2', 'added': 2600, 'done_at': 3800, 'verdict': False, 'live': False,
+             'replaces': 'sonnet1'},
+        ])
+        self.assertEqual(self.step(both_replaced_done, now=3900)[0], 'record-failed-round')
+        # First failed fast while overlapping second is still live and hits 20m -> redispatch second (not fail round)
+        first_dead_second_to = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'opus1', 'added': 1600, 'done_at': 2000, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'sonnet1', 'added': 1605, 'verdict': False, 'live': True},
+        ])
+        action, why, cmd = self.step(first_dead_second_to, now=1605 + 1200)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('sonnet1', why)
+        self.assertIn(f'task {self.B} done sonnet1', cmd)
+        # Parallel replacements that forget replaces= still consume the failed slots and stay bounded
+        unmarked_par = dict(base, tasks=both_failed['tasks'] + [
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2100, 'done_at': 2500, 'verdict': False, 'live': False},
+        ])
+        action, why, _ = self.step(unmarked_par, now=2600)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('sonnet1', why)
+        unmarked_par_done = dict(base, tasks=unmarked_par['tasks'] + [
+            {'kind': 'reviewer', 'id': 'sonnet2', 'added': 2600, 'done_at': 3000, 'verdict': False, 'live': False},
+        ])
+        self.assertEqual(self.step(unmarked_par_done, now=3100)[0], 'record-failed-round')
+        # 2. Sequential retry without replaces= marker (done_at <= next.added) -> used up after two, never loops
+        seq_live = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'done_at': 2800, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag2', 'added': 2800, 'verdict': False, 'live': True},
+        ])
+        self.assertEqual(self.step(seq_live, now=2800 + 1200)[0], 'record-failed-round')
+        seq_done = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'done_at': 2800, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag2', 'added': 2900, 'done_at': 4100, 'verdict': False, 'live': False},
+        ])
+        self.assertEqual(self.step(seq_done, now=4200)[0], 'record-failed-round')
+        # Forgotten marker on a 3rd reviewer after sequential retry must not create a new slot
+        seq_third_live = dict(base, tasks=seq_done['tasks'] + [
+            {'kind': 'reviewer', 'id': 'ag3', 'added': 4200, 'verdict': False, 'live': True},
+        ])
+        self.assertEqual(self.step(seq_third_live, now=4200 + 1200)[0], 'record-failed-round')
+        seq_third_done = dict(base, tasks=seq_done['tasks'] + [
+            {'kind': 'reviewer', 'id': 'ag3', 'added': 4200, 'done_at': 4500, 'verdict': False, 'live': False},
+        ])
+        self.assertEqual(self.step(seq_third_done, now=4600)[0], 'record-failed-round')
+        # 3. Old file without done_at -> today's rule (two failed = used up, never loops)
+        old_two_failed = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag2', 'added': 1605, 'verdict': False, 'live': False},
+        ])
+        self.assertEqual(self.step(old_two_failed, now=2100)[0], 'record-failed-round')
+        old_one_live = dict(base, tasks=[
+            {'kind': 'reviewer', 'id': 'ag1', 'added': 1600, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag2', 'added': 1605, 'verdict': False, 'live': True},
+        ])
+        self.assertEqual(self.step(old_one_live, now=1605 + 1200)[0], 'record-failed-round')
+        # 4. Comment round with both parallel reviewers failed -> redispatch (not park), then park once both exhausted
+        cr_stamps = [['sent', 1000], ['spec_ready', 1200], ['passed', 1300],
+                     ['comment_sent', 1400], ['spec_ready', 1500]]
+        cr_both_failed = dict(both_failed, stamps=cr_stamps)
+        action, why, _ = self.step(cr_both_failed, now=2100)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('opus1', why)
+        cr_second = dict(cr_both_failed, tasks=both_failed['tasks'] + [
+            {'kind': 'reviewer', 'id': 'opus2', 'added': 2100, 'done_at': 2500, 'verdict': False, 'live': False,
+             'replaces': 'opus1'},
+        ])
+        action, why, _ = self.step(cr_second, now=2600)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('sonnet1', why)
+        cr_exhausted = dict(both_replaced_done, stamps=cr_stamps)
+        action, _, cmd = self.step(cr_exhausted, now=3900)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=comment-failed', cmd)
+        # Old file without done_at in a comment round still parks comment-failed
+        cr_old = dict(old_two_failed, stamps=cr_stamps)
+        action, _, cmd = self.step(cr_old, now=2100)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=comment-failed', cmd)
+
+    def test_stopped_resumes_or_parks_by_bounces(self):
+        b0 = self.rec(status='spec', bounces=0, stamps=[['sent', 1000], ['stopped', 1200]])
+        action, _, cmd = self.step(b0, now=1300)
+        self.assertEqual(action, 'resume')
+        self.assertIn(f'bump {self.B} bounces', cmd)
+        b1 = dict(b0, bounces=1)
+        self.assertEqual(self.step(b1, now=1300)[0], 'resume')
+        b2 = dict(b0, bounces=2)
+        action, _, cmd = self.step(b2, now=1300)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=bounces', cmd)
+        # second stop without SPEC READY parks spec-incomplete even with bounces=1
+        b_two_stops = self.rec(status='spec', bounces=1,
+                               stamps=[['sent', 1000], ['stopped', 1200], ['sent', 1300], ['stopped', 1400]])
+        action, _, cmd = self.step(b_two_stops, now=1500)
+        self.assertEqual(action, 'park')
+        self.assertIn('reason=spec-incomplete', cmd)
+
+    def test_passed_auto_vs_manual(self):
+        b = self.rec(status='passed', reviewed_sha=SHA1)
+        action, _, cmd = self.step(b, auto=True)
+        self.assertEqual(action, 'release')
+        self.assertIn(f'hooks.py release {self.B} {SHA1}', cmd)
+        action, _, cmd = self.step(b, auto=False)
+        self.assertEqual(action, 'checkpoint')
+        self.assertIn(f'table checkpoint {batches.wave_of(self.B)}', cmd)
+
+    def test_released_wait_or_reconcile(self):
+        b = self.rec(status='released', branch='feat', stamps=[['sent', 1000], ['ended', 2000]],
+                     tasks=[{'kind': 'worker', 'id': 'fw-' + self.B, 'added': 1000, 'verdict': False, 'live': True}])
+        action, _, cmd = self.step(b, now=2000 + 30 * 60)
+        self.assertEqual(action, 'wait')
+        self.assertIn(f'reconcile {self.B}', cmd)
+        # past parallel_worker_timeout -> reconcile
+        action, _, cmd = self.step(b, now=2000 + 90 * 60)
+        self.assertEqual(action, 'reconcile')
+        self.assertIn(f'reconcile {self.B}', cmd)
+        # worker already done while status is still released -> reconcile immediately
+        b_done = dict(b, tasks=[{'kind': 'worker', 'id': 'fw-' + self.B, 'added': 1000, 'verdict': False, 'live': False}])
+        self.assertEqual(self.step(b_done, now=2100)[0], 'reconcile')
+
+    def test_pr_verify_then_audit_and_never_prints_merge(self):
+        b = self.rec(status='pr', pr=42)
+        action, why, cmd = self.step(b)
+        self.assertEqual(action, 'verify')
+        self.assertIn('gh pr view 42', cmd)
+        self.assertNotRegex(cmd, r'\bmerge\b')
+        b_ver = dict(b, verified_sha=SHA2)
+        for auto in (False, True):
+            action, why, cmd = self.step(b_ver, auto=auto)
+            self.assertEqual(action, 'audit')
+            self.assertEqual(cmd, '')   # never prints a command that merges
+            self.assertIn(SHA2[:9], why)
+        # pr_rounds cap (round 6 stops)
+        b_cap = dict(b, pr_rounds=6)
+        self.assertEqual(self.step(b_cap)[0], 'stop')
+        # W4.2b live reviewer waiting and >20m redispatch
+        b_rev = dict(b_ver, tasks=[{'kind': 'reviewer', 'id': 'r1', 'added': 1000, 'verdict': False, 'live': True}])
+        self.assertEqual(self.step(b_rev, now=1500)[0], 'wait')
+        self.assertEqual(self.step(b_rev, now=1000 + 1200)[0], 'redispatch')
+
+    def test_pr_w42b_reviewer_second_timeout_stops_per_head_with_old_file_fallback(self):
+        # Fix 4: W4.2b allows one re-dispatch per PR head (since verified_at); second timeout -> stop
+        b = self.rec(status='pr', pr=42, verified_sha=SHA2, verified_at=3000, pr_at=2000,
+                     tasks=[
+                         {'kind': 'reviewer', 'id': 'spec-r', 'added': 1500, 'verdict': False, 'live': False},
+                         {'kind': 'reviewer', 'id': 'old-head-r', 'added': 2500, 'verdict': False, 'live': False},
+                         {'kind': 'reviewer', 'id': 'r1', 'added': 3100, 'verdict': False, 'live': True},
+                     ])
+        # prior failed reviewers before verified_at do not count -> r1 gets its 1 re-dispatch
+        action, why, cmd = self.step(b, now=3100 + 1200)
+        self.assertEqual(action, 'redispatch')
+        self.assertIn('r1', why)
+        # re-dispatched r2 also passes 20m -> stop (leave PR open with a note and list in run report)
+        b2 = dict(b, tasks=[
+            {'kind': 'reviewer', 'id': 'spec-r', 'added': 1500, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'r1', 'added': 3100, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'r2', 'added': 4400, 'verdict': False, 'live': True},
+        ])
+        action, why, cmd = self.step(b2, now=4400 + 1200)
+        self.assertEqual(action, 'stop')
+        self.assertIn('r2', why)
+        self.assertIn('run report', why)
+        self.assertIn(f'task {self.B} done r2', cmd)
+        # after r2 is marked done, still stop at this head (does not regress to audit)
+        b2_done = dict(b, tasks=[
+            {'kind': 'reviewer', 'id': 'r1', 'added': 3100, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'r2', 'added': 4400, 'verdict': False, 'live': False},
+        ])
+        self.assertEqual(self.step(b2_done, now=5700)[0], 'stop')
+        # new PR head (new verified_at) resets the per-head count -> audit / fresh re-dispatch
+        b_new_head = dict(b2_done, verified_sha=SHA1, verified_at=6000)
+        self.assertEqual(self.step(b_new_head, now=6100)[0], 'audit')
+        # old file without verified_at: count since batch became pr (pr_at / ended), else all no-verdict reviewers
+        old_with_pr = self.rec(status='pr', pr=42, verified_sha=SHA2, stamps=[['sent', 1000], ['ended', 2000]],
+                               tasks=[
+                                   {'kind': 'reviewer', 'id': 'spec-r', 'added': 1500, 'verdict': False, 'live': False},
+                                   {'kind': 'reviewer', 'id': 'r1', 'added': 2100, 'verdict': False, 'live': True},
+                               ])
+        self.assertEqual(self.step(old_with_pr, now=2100 + 1200)[0], 'redispatch')
+        old_with_pr_2 = dict(old_with_pr, tasks=[
+            {'kind': 'reviewer', 'id': 'spec-r', 'added': 1500, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'r1', 'added': 2100, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'r2', 'added': 3400, 'verdict': False, 'live': True},
+        ])
+        self.assertEqual(self.step(old_with_pr_2, now=3400 + 1200)[0], 'stop')
+        old_bare = self.rec(status='pr', pr=42, verified_sha=SHA2,
+                            tasks=[
+                                {'kind': 'reviewer', 'id': 'r1', 'added': 1000, 'verdict': False, 'live': False},
+                                {'kind': 'reviewer', 'id': 'r2', 'added': 2300, 'verdict': False, 'live': True},
+                            ])
+        self.assertEqual(self.step(old_bare, now=2300 + 1200)[0], 'stop')
+
+    def test_pr_rounds_cap_stops_before_reviewer_and_verification_branches(self):
+        # Fix 6: pr_rounds >= 6 -> stop regardless of verified_sha or live reviewer, naming any live reviewer
+        b_ver = self.rec(status='pr', pr=42, pr_rounds=6, verified_sha=SHA2)
+        action, why, cmd = self.step(b_ver, now=5000)
+        self.assertEqual((action, cmd), ('stop', ''))
+        self.assertIn('6 rounds', why)
+        for vsha in (None, SHA2):
+            for verdict, age in ((False, 100), (False, 1300), (True, 100)):
+                extra = {'verified_sha': vsha} if vsha else {}
+                b_live = self.rec(status='pr', pr=42, pr_rounds=6,
+                                  tasks=[{'kind': 'reviewer', 'id': 'r9', 'added': 1000, 'verdict': verdict, 'live': True}],
+                                  **extra)
+                action, why, cmd = self.step(b_live, now=1000 + age)
+                self.assertEqual(action, 'stop', (vsha, verdict, age))
+                self.assertIn('r9', why, (vsha, verdict, age))
+                self.assertIn(f'task {self.B} done r9', cmd, (vsha, verdict, age))
+
+    def test_terminal_and_unclear_states(self):
+        for st, extra, cell in (
+            ('merged', {'pr': 10}, 'PR #10 merged'),
+            ('closed', {'pr': 11}, 'PR #11 closed'),
+            ('parked', {'reason': 'no-pass'}, 'parked: no pass in 0 rounds'),
+        ):
+            # without a `booked` stamp: listed as bookkeep with the stamp command
+            action, why, cmd = self.step(self.rec(status=st, **extra))
+            self.assertEqual(action, 'bookkeep', st)
+            self.assertIn(f'{cell}; W5 bookkeeping not recorded', why)
+            self.assertIn('after the bookkeeping PR that covers it is open', why)
+            self.assertIn(f'batches.py stamp {self.B} booked', cmd)
+            # with a `booked` stamp: done
+            action, why, cmd = self.step(self.rec(status=st, stamps=[['booked', 5000]], **extra))
+            self.assertEqual((action, why, cmd), ('done', cell, ''), st)
+        for bad in (
+            self.rec(status='mystery'),
+            self.rec(status='spec', stamps=[['sent', 1000], ['spec_ready', 1200]]),    # spec_ready without sha
+            self.rec(status='review'),                                                  # review with no stamps/sha/tasks
+            self.rec(status='passed'),                                                  # passed without reviewed_sha
+            self.rec(status='pr'),                                                      # pr without pr number
+        ):
+            action, why, cmd = self.step(bad)
+            self.assertEqual((action, cmd), ('unclear', ''), bad)
+            self.assertTrue(why)
+
+
+class NextCliTest(Base):
+    def test_next_cli_lists_unfinished_current_run_batches_and_single_batch(self):
+        old = name_at(self.t0 - 7200, 'w1a')
+        b_done = name_at(self.t0 + 120, 'w1c')
+        self.put(old, status='spec')
+        self.put(self.b1, status='passed', reviewed_sha=SHA1)
+        self.put(self.b2, status='pr', pr=12)
+        self.put(b_done, status='merged', pr=9)
+        # manual mode: unbooked merged batch is still listed as bookkeep
+        out = self.ok('next')
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 3, lines)
+        self.assertTrue(lines[0].startswith(f'{self.b1}  checkpoint: '))
+        self.assertIn(f'  | python3 {SCRIPTS}/batches.py table checkpoint ', lines[0])
+        self.assertTrue(lines[1].startswith(f'{self.b2}  verify: '))
+        self.assertTrue(lines[2].startswith(f'{b_done}  bookkeep: PR #9 merged; W5 bookkeeping not recorded'))
+        self.assertIn(f'  | python3 {SCRIPTS}/batches.py stamp {b_done} booked', lines[2])
+        self.assertNotIn(old, out)
+        # stamping booked turns it into done and drops it from `next`
+        self.ok('stamp', b_done, 'booked')
+        out2 = self.ok('next')
+        self.assertEqual(len(out2.splitlines()), 2, out2)
+        self.assertNotIn(b_done, out2)
+        # --auto-merge in the run marker switches passed -> release
+        state.write_json(os.path.join(self.dirs[0], 'runs', 'S1.json'),
+                         {'started': self.t0, 'touched': time.time(), 'args': 'parallel 2 --auto-merge'})
+        out_auto = self.ok('next', self.b1)
+        self.assertIn('  release: ', out_auto)
+        self.assertIn(f'hooks.py release {self.b1} {SHA1}', out_auto)
+        # single booked terminal batch shows done; missing batch exits 1; extra args exit 2
+        self.assertIn('done: PR #9 merged', self.ok('next', b_done))
+        self.assertIn('no batch', self.refused('next', 'missing-batch'))
+        self.assertEqual(self.run_cli('next', self.b1, self.b2, '--session', 'S1').returncode, 2)
+
+    def test_w5_mixed_wave_open_prs_stuck_released_and_skill_wording(self):
+        # Mixed wave: merged, closed, parked, W4.2b 2nd-failure PR, W4.4 round-6 PR, W6 stuck released
+        b_m = name_at(self.t0 + 120, 'w1a')
+        b_c = name_at(self.t0 + 120, 'w1b')
+        b_p = name_at(self.t0 + 120, 'w1c')
+        b_w42b = name_at(self.t0 + 120, 'w1d')
+        b_w44 = name_at(self.t0 + 120, 'w1e')
+        b_stuck = name_at(self.t0 + 120, 'w1f')
+        self.put(b_m, status='merged', pr=10)
+        self.put(b_c, status='closed', pr=11)
+        self.put(b_p, status='parked', reason='no-pass')
+        self.put(b_w42b, status='pr', pr=12, verified_sha=SHA1, verified_at=3000,
+                 tasks=[
+                     {'kind': 'reviewer', 'id': 'r1', 'added': 3100, 'verdict': False, 'live': False},
+                     {'kind': 'reviewer', 'id': 'r2', 'added': 4400, 'verdict': False, 'live': False},
+                 ])
+        self.put(b_w44, status='pr', pr=13, pr_rounds=6, verified_sha=SHA2)
+        self.put(b_stuck, status='released', branch='feat-stuck', stamps=[['sent', 1000], ['ended', 2000]],
+                 tasks=[{'kind': 'worker', 'id': 'fw-' + b_stuck, 'added': 1000, 'verdict': False, 'live': False}])
+        by_batch = {l.split()[0]: l for l in self.ok('next').splitlines()}
+        self.assertIn('  bookkeep: ', by_batch[b_m])
+        self.assertIn('  bookkeep: ', by_batch[b_c])
+        self.assertIn('  bookkeep: ', by_batch[b_p])
+        self.assertIn('  stop: ', by_batch[b_w42b])
+        self.assertIn('  stop: ', by_batch[b_w44])
+        self.assertIn('  reconcile: ', by_batch[b_stuck])
+        # stamp booked succeeds ONLY for merged, closed, parked; refused for open PRs and stuck released
+        for b in (b_m, b_c, b_p):
+            self.ok('stamp', b, 'booked')
+        for b in (b_w42b, b_w44, b_stuck):
+            self.assertIn('stamp booked needs', self.refused('stamp', b, 'booked'), b)
+        after = {l.split()[0]: l for l in self.ok('next').splitlines()}
+        self.assertEqual(set(after), {b_w42b, b_w44, b_stuck})
+        # SKILL.md W3.5 step 4 and W5 wording checks (+ no $0-$9 tokens)
+        skill_path = os.path.join(HERE, '..', 'skills', 'foreman', 'SKILL.md')
+        with open(skill_path, encoding='utf-8') as f:
+            skill = f.read()
+        self.assertNotRegex(skill, r'\$[0-9]')
+        self.assertIn('replaces=<old id>', skill)
+        w5_start = skill.index('- **W5 End of wave.**')
+        w6_start = skill.index('- **W6 Next wave or stop.**')
+        w5 = skill[w5_start:w6_start]
+        self.assertNotIn('only `bookkeep` lines should remain', w5)
+        self.assertIn('`bookkeep`', w5)
+        self.assertIn('`done`', w5)
+        self.assertIn('`stop`', w5)
+        self.assertIn('W4.2b', w5)
+        self.assertIn('W4.3', w5)
+        self.assertIn('W4.4', w5)
+        self.assertIn('W6', w5)
+        self.assertIn('`merged`, `closed` or `parked`', w5)
+        self.assertIn('run report', w5)
 
 
 if __name__ == '__main__':

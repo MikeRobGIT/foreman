@@ -3079,7 +3079,9 @@ class BatchStateWorkerTest(BatchStateCase):
     def test_a_worker_never_runs_batches_py(self):
         script = os.path.join(SCRIPTS, 'batches.py')
         for command in (f'python3 {script} set {self.b1} status=passed reviewed_sha={self.SHA}',
-                        f'python3 {script} --session S1 show', f"bash -c 'python3 {script} table report'"):
+                        f'python3 {script} --session S1 show', f"bash -c 'python3 {script} table report'",
+                        f'python3 {script} next', f'python3 {script} next {self.b1}',
+                        f'python3 {script} reconcile', f'python3 {script} reconcile --all --dry-run'):
             self.assertIn('only the orchestrator writes batch state', self.bash(command, agent='a1') or '', command)
         self.assertIsNone(self.bash(f"cat <<'EOF' > notes.md\npython3 {script} set x status=spec\nEOF", agent='a1'))
         self.assertIsNone(self.bash(f'echo "run batches.py show later"', agent='a1'))
@@ -3098,9 +3100,13 @@ class BatchStateWorkerTest(BatchStateCase):
         script = os.path.join(SCRIPTS, 'batches.py')
         for command in (f'python3 {script} set {self.b1} status=spec rows=IB-1,IB-2 owned=app.py',
                         f'python3 {script} show --json --session S1', f'python3 {script} table checkpoint {self.wave}',
-                        f'python3 {script} note {self.b1} minors /tmp/m.txt', f'{script} task {self.b1} add timer b1'):
+                        f'python3 {script} note {self.b1} minors /tmp/m.txt', f'{script} task {self.b1} add timer b1',
+                        f'python3 {script} next', f'python3 {script} next {self.b1}',
+                        f'python3 {script} reconcile', f'python3 {script} reconcile {self.b1}',
+                        f'python3 {script} reconcile --all --dry-run'):
             self.assertTrue(allowed(command), command)
-        for command in (f'python3 {script} set {self.b1} status=spec', ):
+        for command in (f'python3 {script} set {self.b1} status=spec', f'python3 {script} next',
+                        f'python3 {script} reconcile --all'):
             self.assertFalse(allowed(command, agent='a1'), command)
         for command in (f"python3 {script} note {self.b1} minors 'a;b'", f'python3 {script} set x rows=$X',
                         f'python3 {script} rm x', f'python3 {script} set x status=spec --force', f'python3 {script}'):
@@ -3168,6 +3174,7 @@ class SessionStartTest(Case):
         ctx = out['additionalContext']
         self.assertIn('/foreman parallel 2 --auto-merge', ctx)
         self.assertIn('re-read the foreman skill', ctx)
+        self.assertIn(f'python3 {SCRIPTS}/batches.py next', ctx)
         self.assertIn(f'python3 {SCRIPTS}/batches.py show', ctx)
 
     def test_a_compaction_with_no_run_says_nothing(self):
@@ -3267,6 +3274,15 @@ class BatchStateCheckpointTest(BatchStateCase):
         self.assertIsNone(self.ask())                                   # a batch of the wave is still in review
         self.batches('set', self.b2, 'status=parked', 'reason=no-pass')
         self.assertIsNotNone(self.ask())
+
+    def test_merged_and_closed_count_as_finished_at_checkpoint(self):
+        self.passed(self.b1)
+        self.batches('set', self.b2, 'status=merged', 'pr=713')
+        self.assertIn(f'table checkpoint {self.wave}', self.ask() or '')
+        self.batches('set', self.b2, 'status=closed', 'pr=714')
+        self.assertIn(f'table checkpoint {self.wave}', self.ask() or '')
+        self.batches('set', self.b1, 'status=merged', 'pr=712')
+        self.assertIsNone(self.ask())                                   # all finished: no checkpoint gate
 
     def test_two_waves_at_the_checkpoint_need_both_tables(self):
         w2 = name_at(self.t0 + 600, 'w2a')
@@ -3778,6 +3794,15 @@ class BatchStateReleaseTest(BatchStateCase):
                          {'batch': self.b1, 'spec': True, 'briefed': True, 'time': time.time()})
         self.assertIn(f'record the batch with `python3 {SCRIPTS}/batches.py set {self.b1}', self.release(self.b1))
         self.assertFalse(self.released(self.b1))
+
+    def test_release_refuses_merged_and_closed_batches(self):
+        self.run_marker('parallel 2 --auto-merge')
+        self.batches('set', self.b1, 'status=merged', 'pr=713')
+        self.batches('set', self.b2, 'status=closed', 'pr=714')
+        self.assertIn('release only a passed batch', self.release(self.b1) or '')
+        self.assertIn('release only a passed batch', self.release(self.b2) or '')
+        self.assertFalse(self.released(self.b1))
+        self.assertFalse(self.released(self.b2))
 
 
 class BatchStateTaskStopTest(BatchStateCase):
