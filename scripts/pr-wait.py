@@ -173,6 +173,17 @@ def _running_since_entry(val):
     return None, None
 
 
+def _norm_running_since(raw):
+    if not isinstance(raw, dict):
+        return {}
+    norm = {}
+    for k, v in raw.items():
+        rid, ts = _running_since_entry(v)
+        if ts is not None:
+            norm[k] = {'id': rid, 'ts': ts}
+    return norm
+
+
 def load_or_create_state(sd, pr, sha, now_ts):
     p = state_path(sd, pr, sha)
     rec = state.read_json(p)
@@ -184,6 +195,7 @@ def load_or_create_state(sd, pr, sha, now_ts):
             'anchor': None,
             'head_seen': False,
             'running_since': {},
+            'status_running_since': {},
             'seen_queued': [],
             'all_green_poll': None,
         }
@@ -192,16 +204,8 @@ def load_or_create_state(sd, pr, sha, now_ts):
         rec.setdefault('head_seen', False)
         if not isinstance(rec.get('anchor'), (int, float)):
             rec['anchor'] = None
-        raw_rs = rec.get('running_since')
-        if not isinstance(raw_rs, dict):
-            rec['running_since'] = {}
-        else:
-            norm_rs = {}
-            for k, v in raw_rs.items():
-                rid, ts = _running_since_entry(v)
-                if ts is not None:
-                    norm_rs[k] = {'id': rid, 'ts': ts}
-            rec['running_since'] = norm_rs
+        rec['running_since'] = _norm_running_since(rec.get('running_since'))
+        rec['status_running_since'] = _norm_running_since(rec.get('status_running_since'))
         if not isinstance(rec.get('seen_queued'), list):
             rec['seen_queued'] = []
         agp = rec.get('all_green_poll')
@@ -457,49 +461,60 @@ def evaluate_checks(check_runs, statuses, required_names, source, protection_unr
         if name not in latest_statuses or _newer_status(latest_statuses[name], item):
             latest_statuses[name] = item
 
-    latest = {}
-    for name, r in latest_runs.items():
-        latest[name] = classify_run(r)
-    for name, s in latest_statuses.items():
-        cs = classify_status(s)
-        if name not in latest or cs['ts'] > latest[name]['ts']:
-            latest[name] = cs
+    runs_by_name = {name: classify_run(r) for name, r in latest_runs.items()}
+    statuses_by_name = {name: classify_status(s) for name, s in latest_statuses.items()}
+    reported_names = set(runs_by_name) | set(statuses_by_name)
 
     if required_names:
-        req_set = set(required_names)
-        req_list = list(required_names)
+        req_list = list(dict.fromkeys(required_names))
+        req_set = set(req_list)
     else:
-        req_set = set(latest.keys())
-        req_list = sorted(req_set)
+        req_list = sorted(reported_names)
+        req_set = set(req_list)
 
     passed, skipped, neutral, failed, pending, queued, missing, non_req_failed = [], [], [], [], [], [], [], []
-    running_info = {}
+    run_running, status_running, run_queued = {}, {}, []
 
     for name in req_list:
-        info = latest.get(name)
-        if info is None:
+        r_info = runs_by_name.get(name)
+        s_info = statuses_by_name.get(name)
+        entries = [e for e in (r_info, s_info) if e is not None]
+        if not entries:
             missing.append(name)
             continue
-        st = info['state']
-        if st == 'pass':
-            passed.append(name)
-            if info['conclusion'] == 'skipped':
-                skipped.append(name)
-            elif info['conclusion'] == 'neutral':
-                neutral.append(name)
-        elif st == 'fail':
+        states = {e['state'] for e in entries}
+        if 'fail' in states:
             failed.append(name)
-        elif st == 'queued':
-            queued.append(name)
+        elif 'running' in states or 'queued' in states:
+            if 'running' in states:
+                pending.append(name)
+            else:
+                queued.append(name)
+            if r_info is not None:
+                if r_info['state'] == 'running':
+                    run_running[name] = {'id': r_info.get('id'), 'started_at': r_info['started_at']}
+                elif r_info['state'] == 'queued':
+                    run_queued.append(name)
+            if s_info is not None and s_info['state'] == 'running':
+                status_running[name] = {'id': s_info.get('id'), 'started_at': s_info['started_at']}
         else:
-            pending.append(name)
-            running_info[name] = {'id': info.get('id'), 'started_at': info['started_at']}
+            passed.append(name)
+            if r_info is not None:
+                if r_info['conclusion'] == 'skipped':
+                    skipped.append(name)
+                elif r_info['conclusion'] == 'neutral':
+                    neutral.append(name)
 
-    for name in sorted(latest):
-        if name not in req_set and latest[name]['state'] == 'fail':
+    for name in sorted(reported_names):
+        if name in req_set:
+            continue
+        r_info = runs_by_name.get(name)
+        s_info = statuses_by_name.get(name)
+        if ((r_info is not None and r_info['state'] == 'fail')
+                or (s_info is not None and s_info['state'] == 'fail')):
             non_req_failed.append(name)
 
-    empty = (not required_names) and (not latest)
+    empty = (not required_names) and (not reported_names)
     all_green = (not empty) and (not failed) and (not pending) and (not queued) and (not missing)
     summary = {
         'source': source,
@@ -515,6 +530,11 @@ def evaluate_checks(check_runs, statuses, required_names, source, protection_unr
     }
     if source == 'all' and protection_unreadable:
         summary['protection'] = 'unreadable'
+    running_info = {
+        'check_runs': run_running,
+        'statuses': status_running,
+        'queued_runs': run_queued,
+    }
     return summary, all_green, empty, running_info
 
 
@@ -649,40 +669,55 @@ def update_all_mode_stability(rec, req_source, checks_summary, checks_green, now
 
 # ---- ceiling tracking -----------------------------------------------------------------------------
 
+def _update_running_timer(store, name, info, anchor, now_ts, seen_queued=()):
+    run_id = info.get('id')
+    st = info.get('started_at')
+    valid_st = st if (st is not None and anchor <= st <= now_ts) else None
+    prev_id, prev_ts = _running_since_entry(store.get(name))
+
+    if prev_ts is None:
+        if valid_st is not None:
+            since = valid_st
+        elif name in seen_queued:
+            since = now_ts
+        else:
+            since = anchor
+        store[name] = {'id': run_id, 'ts': float(since)}
+        return True
+    if prev_id is None:
+        since = valid_st if (valid_st is not None and valid_st > prev_ts) else prev_ts
+        if run_id is not None or since != prev_ts or not isinstance(store.get(name), dict):
+            store[name] = {'id': run_id, 'ts': float(since)}
+            return True
+        return False
+    if run_id != prev_id:
+        since = valid_st if valid_st is not None else now_ts
+        store[name] = {'id': run_id, 'ts': float(since)}
+        return True
+    return False
+
+
 def check_ceilings(rec, anchor, checks_summary, checks_empty, running_info, bots_summary, failed_bot_details, merge_unknown, now_ts):
     running_since = rec['running_since']
+    status_running_since = rec['status_running_since']
     seen_queued = set(rec['seen_queued'])
     dirty = False
 
-    for name in checks_summary['queued']:
+    run_running = running_info.get('check_runs') or {}
+    status_running = running_info.get('statuses') or {}
+    run_queued = running_info.get('queued_runs') or []
+
+    for name in run_queued:
         if name not in seen_queued:
             seen_queued.add(name)
             dirty = True
 
-    for name in checks_summary['pending']:
-        info = running_info.get(name) or {}
-        run_id = info.get('id')
-        st = info.get('started_at')
-        valid_st = st if (st is not None and anchor <= st <= now_ts) else None
-        prev_id, prev_ts = _running_since_entry(running_since.get(name))
-
-        if prev_ts is None:
-            if valid_st is not None:
-                since = valid_st
-            elif name in seen_queued:
-                since = now_ts
-            else:
-                since = anchor
-            running_since[name] = {'id': run_id, 'ts': float(since)}
+    for name, info in run_running.items():
+        if _update_running_timer(running_since, name, info, anchor, now_ts, seen_queued):
             dirty = True
-        elif prev_id is None:
-            since = valid_st if (valid_st is not None and valid_st > prev_ts) else prev_ts
-            if run_id is not None or since != prev_ts or not isinstance(running_since.get(name), dict):
-                running_since[name] = {'id': run_id, 'ts': float(since)}
-                dirty = True
-        elif run_id != prev_id:
-            since = valid_st if valid_st is not None else now_ts
-            running_since[name] = {'id': run_id, 'ts': float(since)}
+
+    for name, info in status_running.items():
+        if _update_running_timer(status_running_since, name, info, anchor, now_ts):
             dirty = True
 
     if dirty:
@@ -705,14 +740,22 @@ def check_ceilings(rec, anchor, checks_summary, checks_empty, running_info, bots
 
     slow_running = []
     for n in checks_summary['pending']:
-        _, ts = _running_since_entry(running_since.get(n))
-        if (now_ts - (ts if ts is not None else anchor)) >= RUNNING_CEILING:
+        exceeded = False
+        if n in run_running:
+            _, ts = _running_since_entry(running_since.get(n))
+            if (now_ts - (ts if ts is not None else anchor)) >= RUNNING_CEILING:
+                exceeded = True
+        if not exceeded and n in status_running:
+            _, ts = _running_since_entry(status_running_since.get(n))
+            if (now_ts - (ts if ts is not None else anchor)) >= RUNNING_CEILING:
+                exceeded = True
+        if exceeded:
             slow_running.append(n)
     if slow_running:
         reasons.append(f'running check(s) exceeded 90 min: {", ".join(slow_running)}')
 
-    if checks_summary['queued'] and (now_ts - anchor) >= QUEUED_CEILING:
-        reasons.append(f'check(s) still queued after 3 h: {", ".join(checks_summary["queued"])}')
+    if run_queued and (now_ts - anchor) >= QUEUED_CEILING:
+        reasons.append(f'check(s) still queued after 3 h: {", ".join(run_queued)}')
 
     if merge_unknown and (now_ts - anchor) >= RUNNING_CEILING:
         reasons.append('mergeability still UNKNOWN after 90 min')

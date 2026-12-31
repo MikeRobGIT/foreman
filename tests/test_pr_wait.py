@@ -1586,5 +1586,511 @@ class AllModeStabilityTest(PrWaitCase):
         self.assertEqual(data2['checks']['source'], 'branch_protection')
 
 
+class DualApiSameNameTest(PrWaitCase):
+    def test_required_ci_fail_and_newer_pass_both_orders(self):
+        self.write_config('required_ci: [ci]\n')
+        t0 = self.clock.t
+
+        # Failed check run followed by newer successful commit status -> ci-failed
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'completed', 'conclusion': 'failure',
+                 'started_at': iso(t0), 'completed_at': iso(t0 + 10)},
+            ],
+            statuses=[
+                {'id': 10, 'context': 'ci', 'state': 'success',
+                 'created_at': iso(t0 + 20), 'updated_at': iso(t0 + 30)},
+            ],
+        ))
+        code1, data1, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code1, 3)
+        self.assertEqual(data1['verdict'], 'ci-failed')
+        self.assertEqual(data1['checks']['required'], ['ci'])
+        self.assertEqual(data1['checks']['failed'], ['ci'])
+        self.assertEqual(data1['checks']['passed'], [])
+
+        # Failed commit status followed by newer successful check run -> ci-failed
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 2, 'name': 'ci', 'status': 'completed', 'conclusion': 'success',
+                 'started_at': iso(t0 + 20), 'completed_at': iso(t0 + 30)},
+            ],
+            statuses=[
+                {'id': 11, 'context': 'ci', 'state': 'failure',
+                 'created_at': iso(t0), 'updated_at': iso(t0 + 10)},
+            ],
+        ))
+        code2, data2, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code2, 3)
+        self.assertEqual(data2['verdict'], 'ci-failed')
+        self.assertEqual(data2['checks']['required'], ['ci'])
+        self.assertEqual(data2['checks']['failed'], ['ci'])
+        self.assertEqual(data2['checks']['passed'], [])
+
+    def test_required_ci_pending_or_queued_plus_passed_and_both_running(self):
+        self.write_config('required_ci: [ci]\n')
+        t0 = self.clock.t
+
+        # Running check run + newer successful commit status -> waiting (pending)
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'in_progress', 'conclusion': None,
+                 'started_at': iso(t0)},
+            ],
+            statuses=[
+                {'id': 10, 'context': 'ci', 'state': 'success',
+                 'created_at': iso(t0 + 10), 'updated_at': iso(t0 + 20)},
+            ],
+        ))
+        code1, data1, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code1, 5)
+        self.assertEqual(data1['checks']['pending'], ['ci'])
+        self.assertEqual(data1['checks']['passed'], [])
+        self.assertEqual(data1['checks']['queued'], [])
+
+        # Pending commit status + newer successful check run -> waiting (pending)
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 2, 'name': 'ci', 'status': 'completed', 'conclusion': 'success',
+                 'started_at': iso(t0 + 10), 'completed_at': iso(t0 + 20)},
+            ],
+            statuses=[
+                {'id': 11, 'context': 'ci', 'state': 'pending',
+                 'created_at': iso(t0), 'updated_at': iso(t0 + 5)},
+            ],
+        ))
+        code2, data2, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code2, 5)
+        self.assertEqual(data2['checks']['pending'], ['ci'])
+        self.assertEqual(data2['checks']['passed'], [])
+        self.assertEqual(data2['checks']['queued'], [])
+
+        # Queued check run + newer successful commit status -> waiting (queued)
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 3, 'name': 'ci', 'status': 'queued', 'conclusion': None,
+                 'created_at': iso(t0)},
+            ],
+            statuses=[
+                {'id': 12, 'context': 'ci', 'state': 'success',
+                 'created_at': iso(t0 + 10), 'updated_at': iso(t0 + 20)},
+            ],
+        ))
+        code3, data3, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code3, 5)
+        self.assertEqual(data3['checks']['queued'], ['ci'])
+        self.assertEqual(data3['checks']['pending'], [])
+        self.assertEqual(data3['checks']['passed'], [])
+
+        # Both running -> pending without duplicates
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 4, 'name': 'ci', 'status': 'in_progress', 'conclusion': None,
+                 'started_at': iso(t0)},
+            ],
+            statuses=[
+                {'id': 13, 'context': 'ci', 'state': 'pending',
+                 'created_at': iso(t0 + 5), 'updated_at': iso(t0 + 5)},
+            ],
+        ))
+        code4, data4, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code4, 5)
+        self.assertEqual(data4['checks']['pending'], ['ci'])
+        self.assertEqual(data4['checks']['queued'], [])
+
+        # Queued check run + pending commit status -> pending only, no duplicates
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 5, 'name': 'ci', 'status': 'queued', 'conclusion': None,
+                 'created_at': iso(t0)},
+            ],
+            statuses=[
+                {'id': 14, 'context': 'ci', 'state': 'pending',
+                 'created_at': iso(t0 + 5), 'updated_at': iso(t0 + 5)},
+            ],
+        ))
+        code5, data5, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code5, 5)
+        self.assertEqual(data5['checks']['pending'], ['ci'])
+        self.assertEqual(data5['checks']['queued'], [])
+
+    def test_required_ci_both_passed_including_superseded_and_skipped_neutral(self):
+        self.write_config('required_ci: [ci, skip-check, neut-check]\n')
+        t0 = self.clock.t
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'completed', 'conclusion': 'failure',
+                 'started_at': iso(t0), 'completed_at': iso(t0 + 10)},
+                {'id': 2, 'name': 'ci', 'status': 'completed', 'conclusion': 'success',
+                 'started_at': iso(t0 + 20), 'completed_at': iso(t0 + 30)},
+                {'id': 3, 'name': 'skip-check', 'status': 'completed', 'conclusion': 'skipped',
+                 'started_at': iso(t0), 'completed_at': iso(t0 + 10)},
+                {'id': 4, 'name': 'neut-check', 'status': 'completed', 'conclusion': 'neutral',
+                 'started_at': iso(t0), 'completed_at': iso(t0 + 10)},
+            ],
+            statuses=[
+                {'id': 10, 'context': 'ci', 'state': 'failure',
+                 'created_at': iso(t0), 'updated_at': iso(t0 + 5)},
+                {'id': 11, 'context': 'ci', 'state': 'success',
+                 'created_at': iso(t0 + 15), 'updated_at': iso(t0 + 25)},
+                {'id': 12, 'context': 'skip-check', 'state': 'success',
+                 'created_at': iso(t0 + 15), 'updated_at': iso(t0 + 25)},
+                {'id': 13, 'context': 'neut-check', 'state': 'success',
+                 'created_at': iso(t0 + 15), 'updated_at': iso(t0 + 25)},
+            ],
+        ))
+        code, data, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code, 0)
+        self.assertEqual(data['verdict'], 'ready')
+        self.assertEqual(data['checks']['required'], ['ci', 'skip-check', 'neut-check'])
+        self.assertEqual(data['checks']['passed'], ['ci', 'skip-check', 'neut-check'])
+        self.assertEqual(data['checks']['skipped'], ['skip-check'])
+        self.assertEqual(data['checks']['neutral'], ['neut-check'])
+        self.assertEqual(data['checks']['failed'], [])
+
+    def test_branch_protection_dual_api_orders_pending_and_both_passed(self):
+        t0 = self.clock.t
+        prot = {'checks': [{'context': 'ci'}], 'contexts': ['ci']}
+
+        # Failed check run + newer passing status
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'completed', 'conclusion': 'failure',
+                 'completed_at': iso(t0 + 10)},
+            ],
+            statuses=[
+                {'id': 10, 'context': 'ci', 'state': 'success', 'updated_at': iso(t0 + 20)},
+            ],
+            protection=prot,
+        ))
+        code1, data1, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code1, 3)
+        self.assertEqual(data1['checks']['source'], 'branch_protection')
+        self.assertEqual(data1['checks']['failed'], ['ci'])
+
+        # Failed status + newer passing check run
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 2, 'name': 'ci', 'status': 'completed', 'conclusion': 'success',
+                 'completed_at': iso(t0 + 20)},
+            ],
+            statuses=[
+                {'id': 11, 'context': 'ci', 'state': 'error', 'updated_at': iso(t0 + 10)},
+            ],
+            protection=prot,
+        ))
+        code2, data2, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code2, 3)
+        self.assertEqual(data2['checks']['source'], 'branch_protection')
+        self.assertEqual(data2['checks']['failed'], ['ci'])
+
+        # Pending status + newer passing check run
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 3, 'name': 'ci', 'status': 'completed', 'conclusion': 'success',
+                 'completed_at': iso(t0 + 20)},
+            ],
+            statuses=[
+                {'id': 12, 'context': 'ci', 'state': 'pending', 'updated_at': iso(t0 + 10)},
+            ],
+            protection=prot,
+        ))
+        code3, data3, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code3, 5)
+        self.assertEqual(data3['checks']['pending'], ['ci'])
+
+        # Both passed -> ready without duplicates; non-required dual-api failure listed once
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 4, 'name': 'ci', 'status': 'completed', 'conclusion': 'success',
+                 'completed_at': iso(t0 + 10)},
+                {'id': 5, 'name': 'extra', 'status': 'completed', 'conclusion': 'failure',
+                 'completed_at': iso(t0 + 10)},
+            ],
+            statuses=[
+                {'id': 13, 'context': 'ci', 'state': 'success', 'updated_at': iso(t0 + 20)},
+                {'id': 14, 'context': 'extra', 'state': 'success', 'updated_at': iso(t0 + 20)},
+            ],
+            protection=prot,
+        ))
+        code4, data4, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code4, 0)
+        self.assertEqual(data4['checks']['source'], 'branch_protection')
+        self.assertEqual(data4['checks']['required'], ['ci'])
+        self.assertEqual(data4['checks']['passed'], ['ci'])
+        self.assertEqual(data4['checks']['non_required_failed'], ['extra'])
+
+    def test_all_mode_dual_api_orders_pending_and_both_passed(self):
+        t0 = self.clock.t
+
+        # Failed check run + newer passing status -> ci-failed
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'completed', 'conclusion': 'failure',
+                 'completed_at': iso(t0 + 10)},
+            ],
+            statuses=[
+                {'id': 10, 'context': 'ci', 'state': 'success', 'updated_at': iso(t0 + 20)},
+            ],
+        ))
+        code1, data1, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code1, 3)
+        self.assertEqual(data1['checks']['source'], 'all')
+        self.assertEqual(data1['checks']['required'], ['ci'])
+        self.assertEqual(data1['checks']['failed'], ['ci'])
+
+        # Failed status + newer passing check run -> ci-failed
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 2, 'name': 'ci', 'status': 'completed', 'conclusion': 'success',
+                 'completed_at': iso(t0 + 20)},
+            ],
+            statuses=[
+                {'id': 11, 'context': 'ci', 'state': 'failure', 'updated_at': iso(t0 + 10)},
+            ],
+        ))
+        code2, data2, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code2, 3)
+        self.assertEqual(data2['checks']['source'], 'all')
+        self.assertEqual(data2['checks']['required'], ['ci'])
+        self.assertEqual(data2['checks']['failed'], ['ci'])
+
+        # One pending + one passed -> waiting
+        self.set_gh(self.base_routes(
+            check_runs=[
+                {'id': 3, 'name': 'ci', 'status': 'in_progress', 'conclusion': None,
+                 'started_at': iso(t0 + 10)},
+            ],
+            statuses=[
+                {'id': 12, 'context': 'ci', 'state': 'success', 'updated_at': iso(t0 + 20)},
+            ],
+        ))
+        code3, data3, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code3, 5)
+        self.assertEqual(data3['checks']['source'], 'all')
+        self.assertEqual(data3['checks']['required'], ['ci'])
+        self.assertEqual(data3['checks']['pending'], ['ci'])
+
+        # Both passed -> settles after 30s with no duplicates
+        both_green = self.base_routes(
+            check_runs=[
+                {'id': 4, 'name': 'ci', 'status': 'completed', 'conclusion': 'success',
+                 'completed_at': iso(t0 + 10)},
+            ],
+            statuses=[
+                {'id': 13, 'context': 'ci', 'state': 'success', 'updated_at': iso(t0 + 20)},
+            ],
+        )
+        self.set_gh(both_green)
+        code4, data4, _ = self.run_wait([str(self.PR), self.SHA, '--interval', '60'])
+        self.assertEqual(code4, 0)
+        self.assertEqual(data4['checks']['source'], 'all')
+        self.assertEqual(data4['checks']['required'], ['ci'])
+        self.assertEqual(data4['checks']['passed'], ['ci'])
+
+    def test_dual_api_ceiling_timers_kept_apart(self):
+        self.write_config('required_ci: [ci]\n')
+        t0 = self.clock.t
+
+        # Case 1: Check run starts at t0 (id=1), commit status starts at t0+60m (same numeric id=1).
+        # Check run passes at t0+80m; commit status is still pending at t0+90m -> must stay waiting until t0+150m.
+        self.set_gh(self.base_routes(
+            check_suites=[{'id': 1, 'created_at': iso(t0)}],
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'in_progress', 'conclusion': None,
+                 'started_at': iso(t0)},
+            ],
+            statuses=[],
+        ))
+        code1, _, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code1, 5)
+
+        self.clock.t = t0 + 60 * 60
+        self.set_gh(self.base_routes(
+            check_suites=[{'id': 1, 'created_at': iso(t0)}],
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'in_progress', 'conclusion': None,
+                 'started_at': iso(t0)},
+            ],
+            statuses=[
+                {'id': 1, 'context': 'ci', 'state': 'pending',
+                 'created_at': iso(t0 + 60 * 60), 'updated_at': iso(t0 + 60 * 60)},
+            ],
+        ))
+        code2, _, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code2, 5)
+
+        # At t0+90m: check run has passed, status has only been pending 30m -> waiting!
+        self.clock.t = t0 + 90 * 60
+        status_only_pending = self.base_routes(
+            check_suites=[{'id': 1, 'created_at': iso(t0)}],
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'completed', 'conclusion': 'success',
+                 'started_at': iso(t0), 'completed_at': iso(t0 + 80 * 60)},
+            ],
+            statuses=[
+                {'id': 1, 'context': 'ci', 'state': 'pending',
+                 'created_at': iso(t0 + 60 * 60), 'updated_at': iso(t0 + 60 * 60)},
+            ],
+        )
+        self.set_gh(status_only_pending)
+        code3, data3, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code3, 5)
+        self.assertEqual(data3['verdict'], 'waiting')
+
+        # At t0+150m (90m after status started): hits ceiling!
+        self.clock.t = t0 + 150 * 60
+        self.set_gh(status_only_pending)
+        code4, data4, _ = self.run_wait([str(self.PR), self.SHA, '--once'])
+        self.assertEqual(code4, 8)
+        self.assertEqual(data4['verdict'], 'ceiling')
+        self.assertEqual(data4['waited_minutes'], 150.0)
+
+        # Case 2: Both running simultaneously (check run from t0, newer status from t0+60m).
+        # At t0+90m check run hits 90m ceiling even though status is newer!
+        sha2 = '1' * 40
+        self.clock = FakeClock(t0)
+        both_running = self.base_routes(
+            sha=sha2,
+            check_suites=[{'id': 1, 'created_at': iso(t0)}],
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'in_progress', 'conclusion': None,
+                 'started_at': iso(t0)},
+            ],
+            statuses=[
+                {'id': 1, 'context': 'ci', 'state': 'pending',
+                 'created_at': iso(t0 + 60 * 60), 'updated_at': iso(t0 + 60 * 60)},
+            ],
+        )
+        self.clock.t = t0 + 90 * 60
+        self.set_gh(both_running)
+        code5, data5, _ = self.run_wait([str(self.PR), sha2, '--once'])
+        self.assertEqual(code5, 8)
+        self.assertEqual(data5['verdict'], 'ceiling')
+        self.assertEqual(data5['checks']['pending'], ['ci'])
+
+        # Case 3: Reverse — status started at t0 (id=1), check run starts at t0+60m (id=1).
+        # Status passes at t0+80m -> check run gets full 90m until t0+150m.
+        sha3 = '2' * 40
+        self.clock = FakeClock(t0)
+        self.set_gh(self.base_routes(
+            sha=sha3,
+            check_suites=[{'id': 1, 'created_at': iso(t0)}],
+            check_runs=[],
+            statuses=[
+                {'id': 1, 'context': 'ci', 'state': 'pending',
+                 'created_at': iso(t0), 'updated_at': iso(t0)},
+            ],
+        ))
+        self.assertEqual(self.run_wait([str(self.PR), sha3, '--once'])[0], 5)
+
+        self.clock.t = t0 + 90 * 60
+        run_only_pending = self.base_routes(
+            sha=sha3,
+            check_suites=[{'id': 1, 'created_at': iso(t0)}],
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'in_progress', 'conclusion': None,
+                 'started_at': iso(t0 + 60 * 60)},
+            ],
+            statuses=[
+                {'id': 2, 'context': 'ci', 'state': 'success',
+                 'created_at': iso(t0 + 80 * 60), 'updated_at': iso(t0 + 80 * 60)},
+            ],
+        )
+        self.set_gh(run_only_pending)
+        code6, data6, _ = self.run_wait([str(self.PR), sha3, '--once'])
+        self.assertEqual(code6, 5)
+        self.assertEqual(data6['verdict'], 'waiting')
+
+        self.clock.t = t0 + 150 * 60
+        self.set_gh(run_only_pending)
+        code7, data7, _ = self.run_wait([str(self.PR), sha3, '--once'])
+        self.assertEqual(code7, 8)
+        self.assertEqual(data7['verdict'], 'ceiling')
+
+        # Case 4: Check run queued since t0 while status is pending (started t0+120m).
+        # At t0+180m: status only 60m old, but queued check run hits 3h queued ceiling.
+        sha4 = '3' * 40
+        self.clock = FakeClock(t0 + 180 * 60)
+        self.set_gh(self.base_routes(
+            sha=sha4,
+            check_suites=[{'id': 1, 'created_at': iso(t0)}],
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'queued', 'conclusion': None,
+                 'created_at': iso(t0)},
+            ],
+            statuses=[
+                {'id': 1, 'context': 'ci', 'state': 'pending',
+                 'created_at': iso(t0 + 120 * 60), 'updated_at': iso(t0 + 120 * 60)},
+            ],
+        ))
+        code8, data8, _ = self.run_wait([str(self.PR), sha4, '--once'])
+        self.assertEqual(code8, 8)
+        self.assertEqual(data8['verdict'], 'ceiling')
+        self.assertIn('queued', data8['detail'])
+
+        # Case 5: Check run queued while status is pending (no started_at when run starts later).
+        # Status passes at t0+30m, check run starts running without started_at at t0+120m -> gets 90m until t0+210m.
+        sha5 = '4' * 40
+        self.clock = FakeClock(t0)
+        self.set_gh(self.base_routes(
+            sha=sha5,
+            check_suites=[{'id': 1, 'created_at': iso(t0)}],
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'queued', 'conclusion': None},
+            ],
+            statuses=[
+                {'id': 1, 'context': 'ci', 'state': 'pending',
+                 'created_at': iso(t0), 'updated_at': iso(t0)},
+            ],
+        ))
+        self.assertEqual(self.run_wait([str(self.PR), sha5, '--once'])[0], 5)
+
+        self.clock.t = t0 + 120 * 60
+        run_started_no_ts = self.base_routes(
+            sha=sha5,
+            check_suites=[{'id': 1, 'created_at': iso(t0)}],
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'in_progress', 'conclusion': None},
+            ],
+            statuses=[
+                {'id': 2, 'context': 'ci', 'state': 'success',
+                 'created_at': iso(t0 + 30 * 60), 'updated_at': iso(t0 + 30 * 60)},
+            ],
+        )
+        self.set_gh(run_started_no_ts)
+        self.assertEqual(self.run_wait([str(self.PR), sha5, '--once'])[0], 5)
+
+        self.clock.t = t0 + 209 * 60
+        self.set_gh(run_started_no_ts)
+        self.assertEqual(self.run_wait([str(self.PR), sha5, '--once'])[0], 5)
+
+        self.clock.t = t0 + 210 * 60
+        self.set_gh(run_started_no_ts)
+        code9, data9, _ = self.run_wait([str(self.PR), sha5, '--once'])
+        self.assertEqual(code9, 8)
+        self.assertEqual(data9['verdict'], 'ceiling')
+        self.assertEqual(data9['waited_minutes'], 210.0)
+
+        # Case 6: Both check run and commit status exceed 90m -> 'ci' reported once in detail.
+        sha6 = '5' * 40
+        self.clock = FakeClock(t0 + 90 * 60)
+        self.set_gh(self.base_routes(
+            sha=sha6,
+            check_suites=[{'id': 1, 'created_at': iso(t0)}],
+            check_runs=[
+                {'id': 1, 'name': 'ci', 'status': 'in_progress', 'conclusion': None,
+                 'started_at': iso(t0)},
+            ],
+            statuses=[
+                {'id': 1, 'context': 'ci', 'state': 'pending',
+                 'created_at': iso(t0), 'updated_at': iso(t0)},
+            ],
+        ))
+        code10, data10, _ = self.run_wait([str(self.PR), sha6, '--once'])
+        self.assertEqual(code10, 8)
+        self.assertEqual(data10['detail'], 'running check(s) exceeded 90 min: ci')
+
+
 if __name__ == '__main__':
     unittest.main()

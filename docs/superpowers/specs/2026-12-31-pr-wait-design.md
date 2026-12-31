@@ -23,8 +23,10 @@ line is JSON `{verdict, pr, sha, checks, bots, waited_minutes, detail}`; short h
 | 8 | ceiling | a bot or missing check after 90 min, a running check 90 min after it started, or a check still queued after 3 h |
 | 9 | query-failed | 5 consecutive failed reads |
 
-- **Checks** come from the commit's check runs (paginated, 100 a page) and commit statuses, latest run per name. Names come from
-  `required_ci`; when unset, the checks branch protection requires, else all. For branch protection, an HTTP 403 or 429 that
+- **Checks** come from the commit's check runs (paginated, 100 a page) and commit statuses, latest run per name. When a name
+  appears in both APIs, take the latest within each API separately and combine them (any failed is failed, else any
+  running/pending/queued is that, else passed), keeping their ceiling timers apart and output lists deduplicated by name.
+  Names come from `required_ci`; when unset, the checks branch protection requires, else all. For branch protection, an HTTP 403 or 429 that
   is a rate limit (message mentions rate limit, secondary rate or abuse) is a failed read, never "no protection". Any other
   403, and a 404 that isn't "Branch not protected", still falls back to all checks (a non-admin token can't tell), with
   `checks.source: "all"` plus `checks.protection: "unreadable"` and a human line noting that required checks could not be read
