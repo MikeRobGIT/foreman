@@ -467,7 +467,7 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
   7. **After every merge** run `python3 $FOREMAN/batches.py reconcile <batch>` (records `merged`), run
      `post_merge_check` (under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`, like every gate) on the updated main and confirm it ran tasks (a
      change-scoped command such as `--affected` runs nothing on the default branch). When it passes, record
-     `python3 $FOREMAN/batches.py stamp <batch> checked` (only when `post_merge_check` is configured). Red: stop merging and
+     `python3 $FOREMAN/batches.py stamp <batch> checked` (it defaults to `{{gate}}`; skip it when neither is configured). Red: stop merging and
      report; a fix or revert goes through a PR. Then run `python3 $FOREMAN/batches.py next` for the remaining
      batches.
 - **W5 End of wave.** Run `python3 $FOREMAN/batches.py next`: W5 may start when every batch of this wave is `bookkeep`, `done`, a `stop` leaving a PR open for the human (W4.2b, W4.4), a PR left open after an undrivable W4.3 surface check, or a W6-stuck `released` batch. Pull main; run `{{gate}}` and `post_merge_check`, each under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`; red: stop. Then ONE bookkeeping PR,

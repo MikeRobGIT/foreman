@@ -1040,7 +1040,7 @@ def next_limits(store):
             if best is None or float(m.get('touched', 0)) > float(best.get('touched', 0)):
                 best = m
     auto = bool(best) and bool({'loop', '--auto-merge'} & set(str(best.get('args') or '').split()))
-    pmc = conf.get('post_merge_check')
+    pmc = conf.get('post_merge_check') or conf.get('gate')   # the documented default
     return {
         'spec_review_rounds': int(conf.get('spec_review_rounds') or cfg.DEFAULTS['spec_review_rounds']),
         'spec_phase_timeout': int(conf.get('spec_phase_timeout') or cfg.DEFAULTS['spec_phase_timeout']),
@@ -1201,8 +1201,8 @@ def reconcile_one(store, b, dry_run):
             print(f"{name}  changed, skipped ({', '.join(diffs)})")
             return
         if new_head:
-            if cur.get('findings_at') is None or same_sha(head_oid, cur.get('findings_sha')):
-                print(f'{name}  changed, skipped (findings cleared)')
+            if cur.get('findings_at') != b.get('findings_at') or same_sha(head_oid, cur.get('findings_sha')):
+                print(f'{name}  changed, skipped (findings changed)')
                 return
             cur['pr_head'] = head_oid
             store.write(name + '.json', cur)

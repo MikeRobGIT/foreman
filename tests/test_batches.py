@@ -942,6 +942,18 @@ echo '[{{"number":61,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}
         self.assertEqual((b2['status'], b2['branch'], b2.get('pr')), ('released', 'feat-new', None))
         self.assertIn('changed, skipped', p2.stdout.lower())
 
+    def test_newer_findings_meanwhile_do_not_get_the_older_head(self):
+        self.put(self.b1, status='pr', pr=42, branch='feat-pr', pr_rounds=1, findings_sha=SHA1, findings_at=self.t0)
+        self.set_gh(f'''
+"{sys.executable}" "{BATCHES}" bump {self.b1} pr_rounds sha={'c' * 40} --session S1 || exit 9
+echo '{{"number":42,"state":"OPEN","headRefName":"feat-pr","headRefOid":"{SHA2}"}}'
+''')
+        p = self.run_cli('reconcile', self.b1, '--session', 'S1')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('changed, skipped', p.stdout)
+        self.assertNotIn('pr_head', self.show(self.b1))
+        self.assertIn('  wait: ', self.ok('next', self.b1))
+
     def test_reconcile_usage_and_missing_batch(self):
         self.assertEqual(self.run_cli('reconcile', self.b1, '--all', '--session', 'S1').returncode, 2)
         self.assertEqual(self.run_cli('reconcile', '--bogus', '--session', 'S1').returncode, 2)
@@ -1915,7 +1927,7 @@ class NextCliTest(Base):
         self.put(old, status='spec')
         self.put(self.b1, status='passed', reviewed_sha=SHA1)
         self.put(self.b2, status='pr', pr=12)
-        self.put(b_done, status='merged', pr=9)
+        self.put(b_done, status='merged', stamps=[['checked', 1000]], pr=9)
         # manual mode: unbooked merged batch is still listed as bookkeep
         out = self.ok('next')
         lines = out.splitlines()
@@ -1950,7 +1962,7 @@ class NextCliTest(Base):
         b_w42b = name_at(self.t0 + 120, 'w1d')
         b_w44 = name_at(self.t0 + 120, 'w1e')
         b_stuck = name_at(self.t0 + 120, 'w1f')
-        self.put(b_m, status='merged', pr=10)
+        self.put(b_m, status='merged', stamps=[['checked', 1000]], pr=10)
         self.put(b_c, status='closed', pr=11)
         self.put(b_p, status='parked', reason='no-pass')
         self.put(b_w42b, status='pr', pr=12, verified_sha=SHA1, verified_at=3000,
@@ -2029,12 +2041,12 @@ class NextCliTest(Base):
         self.marker('S2', started=self.t0, touched=time.time() + 10)
         b_rel = name_at(self.t0 + 120, 'w1c')
         b_pr = name_at(self.t0 + 120, 'w1d')
-        self.put(self.b1, sid='S1', status='merged', pr=10)
+        self.put(self.b1, sid='S1', status='merged', stamps=[['checked', 1000]], pr=10)
         self.put(self.b2, sid='S1', status='passed', reviewed_sha=SHA1)
         self.put(b_rel, sid='S1', status='released', branch='feat-s1', stamps=[['sent', 1000], ['ended', 2000]])
         self.put(b_pr, sid='S1', status='pr', pr=42)
         # S2 also has self.b1 (unbooked) so following a bare command would mutate S2 instead of S1
-        self.put(self.b1, sid='S2', status='merged', pr=20)
+        self.put(self.b1, sid='S2', status='merged', stamps=[['checked', 1000]], pr=20)
 
         # 1. Explicit --session S1 while S2 is default: every batches.py command carries --session S1
         p = self.run_cli('next', '--session', 'S1')
