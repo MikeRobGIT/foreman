@@ -3103,6 +3103,8 @@ class BatchStateWorkerTest(BatchStateCase):
                         f'python3 {script} note {self.b1} minors /tmp/m.txt', f'{script} task {self.b1} add timer b1',
                         f'python3 {script} next', f'python3 {script} next {self.b1}',
                         f'python3 {script} next --session S1', f'python3 {script} show --session S1',
+                        f'python3 {script} bump {self.b1} pr_rounds sha={self.SHA}',
+                        f'python3 {script} bump {self.b1} pr_rounds sha={self.SHA} --session S1',
                         f'python3 {script} stamp {self.b1} booked --session S1',
                         f'python3 {script} table checkpoint {self.wave} --session S1',
                         f'python3 {script} reconcile', f'python3 {script} reconcile {self.b1}',
@@ -3110,6 +3112,7 @@ class BatchStateWorkerTest(BatchStateCase):
                         f'python3 {script} reconcile --all --dry-run'):
             self.assertTrue(allowed(command), command)
         for command in (f'python3 {script} set {self.b1} status=spec', f'python3 {script} next',
+                        f'python3 {script} bump {self.b1} pr_rounds sha={self.SHA}',
                         f'python3 {script} next --session S1', f'python3 {script} stamp {self.b1} booked --session S1',
                         f'python3 {script} reconcile --all'):
             self.assertFalse(allowed(command, agent='a1'), command)
@@ -3165,42 +3168,53 @@ class SessionStartTest(Case):
         self.start()
         self.assertEqual(sorted(os.listdir(self.fx.tmp)), before)
 
-    def compact(self, sid='S1', source='compact'):
+    def compact(self, sid='S1', source='compact', **env):
         p = subprocess.run([sys.executable, HOOKS, 'session-start'], input=json.dumps(
             {'hook_event_name': 'SessionStart', 'session_id': sid, 'cwd': self.fx.work, 'source': source}),
-            capture_output=True, text=True, env=self.fx.env, cwd=self.fx.work)
+            capture_output=True, text=True, env=dict(self.fx.env, **env), cwd=self.fx.work)
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)['hookSpecificOutput'] if p.stdout.strip() else None
 
     def test_a_compaction_in_a_live_run_reminds_the_session_where_the_rules_are(self):
         self.fx.start_run(prompt='/foreman parallel 2 --auto-merge')
+        # Without FOREMAN_SESSION (or CLAUDE_ENV_FILE), even the default session carries --session S1
         out = self.compact()
         self.assertEqual(out['hookEventName'], 'SessionStart')
         ctx = out['additionalContext']
         self.assertIn('/foreman parallel 2 --auto-merge', ctx)
         self.assertIn('re-read the foreman skill', ctx)
-        self.assertIn(f'`python3 {SCRIPTS}/batches.py next`', ctx)
-        self.assertIn(f'`python3 {SCRIPTS}/batches.py show`', ctx)
-        self.assertNotIn('--session', ctx)
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next --session S1`', ctx)
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py show --session S1`', ctx)
+        # With FOREMAN_SESSION=S1 (or CLAUDE_ENV_FILE exporting it), --session is left out
+        out_env = self.compact(FOREMAN_SESSION='S1')
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next`', out_env['additionalContext'])
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py show`', out_env['additionalContext'])
+        self.assertNotIn('--session', out_env['additionalContext'])
+        env_file = os.path.join(self.fx.tmp, 'compact-env.sh')
+        out_file = self.compact(CLAUDE_ENV_FILE=env_file)
+        self.assertNotIn('--session', out_file['additionalContext'])
 
     def test_a_compaction_in_a_non_default_run_includes_session_flag(self):
         self.fx.start_run(sid='S1', prompt='/foreman parallel 2')
         time.sleep(0.01)
         self.fx.start_run(sid='S2', prompt='/foreman parallel 2')
-        out_s1 = self.compact(sid='S1')
-        ctx_s1 = out_s1['additionalContext']
-        self.assertIn(f'`python3 {SCRIPTS}/batches.py next --session S1`', ctx_s1)
-        self.assertIn(f'`python3 {SCRIPTS}/batches.py show --session S1`', ctx_s1)
-        for cmd in (f'python3 {SCRIPTS}/batches.py next --session S1',
-                    f'python3 {SCRIPTS}/batches.py show --session S1'):
-            perm, _ = self.fx.hook('permission', self.fx.payload('Bash', {'command': cmd}, sid='S1',
-                                                                 event='PermissionRequest'))
-            self.assertIsNotNone(perm, cmd)
-        out_s2 = self.compact(sid='S2')
-        ctx_s2 = out_s2['additionalContext']
-        self.assertIn(f'`python3 {SCRIPTS}/batches.py next`', ctx_s2)
-        self.assertIn(f'`python3 {SCRIPTS}/batches.py show`', ctx_s2)
-        self.assertNotIn('--session', ctx_s2)
+        for sid in ('S1', 'S2'):
+            out = self.compact(sid=sid)
+            ctx = out['additionalContext']
+            self.assertIn(f'`python3 {SCRIPTS}/batches.py next --session {sid}`', ctx)
+            self.assertIn(f'`python3 {SCRIPTS}/batches.py show --session {sid}`', ctx)
+            for cmd in (f'python3 {SCRIPTS}/batches.py next --session {sid}',
+                        f'python3 {SCRIPTS}/batches.py show --session {sid}'):
+                perm, _ = self.fx.hook('permission', self.fx.payload('Bash', {'command': cmd}, sid=sid,
+                                                                     event='PermissionRequest'))
+                self.assertIsNotNone(perm, cmd)
+        # With FOREMAN_SESSION set to the session (even non-default S1), --session is omitted
+        out_s1_env = self.compact(sid='S1', FOREMAN_SESSION='S1')
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next`', out_s1_env['additionalContext'])
+        self.assertNotIn('--session', out_s1_env['additionalContext'])
+        # With FOREMAN_SESSION set to a different session, --session is kept
+        out_s2_wrong = self.compact(sid='S2', FOREMAN_SESSION='S1')
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next --session S2`', out_s2_wrong['additionalContext'])
 
     def test_a_compaction_with_no_run_says_nothing(self):
         self.assertIsNone(self.compact())

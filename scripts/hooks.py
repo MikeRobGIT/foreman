@@ -398,11 +398,10 @@ def session_start(h):
         run_sid = h.run_sid(repo) if repo else None
         m = marker(repo, run_sid) if repo else None
         if m:
+            exported = bool(path and BATCH.match(sid))
             env_sid = os.environ.get('FOREMAN_SESSION')
-            bare_env = batches.canonical(repo.dirs, env_sid) if env_sid and not path else None
-            suffix = (f' --session {run_sid}'
-                      if run_sid != batches.default_session(repo.dirs)
-                      or (bare_env is not None and bare_env != run_sid) else '')
+            env_canon = batches.canonical(repo.dirs, env_sid) if env_sid and BATCH.match(env_sid) else None
+            suffix = '' if exported or env_canon == run_sid else f' --session {run_sid}'
             print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext':
                   f"foreman: this session is in a run (`/foreman {m[1].get('args') or ''}`) and its context was just compacted. "
                   'Before the next step, re-read the foreman skill: the Steps for a serial pass, and for `parallel` the '

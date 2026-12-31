@@ -3,8 +3,8 @@
 
   batches.py set <batch> key=value...                  create the file on first use; set the keys
   batches.py note <batch> minors|questions|park_note <file>   the field becomes the file's non-empty lines
-  batches.py bump <batch> pr_rounds|bounces            add one
-  batches.py stamp <batch> sent|comment_sent|spec_ready|stopped|booked
+  batches.py bump <batch> pr_rounds [sha=<head>] | bounces   add one
+  batches.py stamp <batch> sent|comment_sent|spec_ready|stopped|checked|booked
   batches.py task <batch> add <kind> <id> [replaces=<old id>] | verdict <id> | done <id>
   batches.py add-round <batch> r=<n> sha=<sha> entry=<n> [fallthrough=<adapter:why,...>] explore=<pass|revise|none>
                        crit=<n> imp=<n> minor=<n>
@@ -68,7 +68,7 @@ FIELDS = {
 }
 COUNTERS = ('pr_rounds', 'bounces')
 TEXTS = ('minors', 'questions', 'park_note')
-STAMPS = ('sent', 'comment_sent', 'spec_ready', 'stopped', 'booked')
+STAMPS = ('sent', 'comment_sent', 'spec_ready', 'stopped', 'checked', 'booked')
 KINDS = ('worker', 'timer', 'chain', 'reviewer')
 WHYS = ('error', 'quota', 'reads-repo', 'timeout', 'missing')
 
@@ -131,6 +131,8 @@ class Store:
                 return json.load(f)
         except ValueError:
             raise Fail(f'corrupt batch state: {best[1]}')
+        except OSError as e:
+            raise Fail(f'unreadable batch state: {best[1]} ({e.strerror})')
 
     def write(self, name, data):
         """Every dir's temp file first, then each moved into place. A dir that fails after the first was replaced
@@ -180,24 +182,26 @@ class Store:
         s = float(best.get('started', 0))
         return s - s % 60
 
-    def all_batches(self):
-        """Every batch in this session across the dirs, by name (ignores any live run marker)."""
+    def batch_names(self):
+        """Every valid batch name in this session across the dirs, sorted (reads no batch files)."""
         names = set()
         for d in self.dirs:
             for p in glob.glob(os.path.join(glob.escape(self.path(d, '')), '*.json')):
-                names.add(os.path.basename(p)[:-len('.json')])
-        out = []
-        for n in sorted(names):
-            if NAME.fullmatch(n):
-                b = self.read(n + '.json')
-                if isinstance(b, dict):
-                    out.append(b)
-        return out
+                n = os.path.basename(p)[:-len('.json')]
+                if NAME.fullmatch(n):
+                    names.add(n)
+        return sorted(names)
 
     def batches(self):
         """Every batch of the current run (the whole session with no live run marker), by name."""
         since = self.started()
-        return [b for b in self.all_batches() if since is None or batch_time(b['batch']) >= since]
+        out = []
+        for n in self.batch_names():
+            if since is None or batch_time(n) >= since:
+                b = self.read(n + '.json')
+                if isinstance(b, dict):
+                    out.append(b)
+        return out
 
 
 def all_stores(main, dirs):
@@ -311,6 +315,11 @@ def cmd_set(store, name, args):
     kv = pairs(args, FIELDS)
 
     def change(b):
+        # The same head can be verified again once the worker has reported: a red or missing check can recover without a commit.
+        if ('verified_sha' in kv and same_sha(kv['verified_sha'], b.get('findings_sha'))
+                and float(b.get('pr_report_at') or 0) < float(b.get('findings_at') or 0)):
+            raise Fail(f"verified_sha {kv['verified_sha'][:9]} is the head that had findings; wait for a new head or for "
+                       "the worker's new report (set status=pr pr=<n>)")
         before, reviewed, prev_vsha = b.get('status'), b.get('reviewed_sha'), b.get('verified_sha')
         b.update({k: int(v) if k == 'pr' else v for k, v in kv.items()})
         st = b.get('status')
@@ -339,8 +348,15 @@ def cmd_set(store, name, args):
                 stamp(b, 'ended')
             if st != before and st == 'pr':
                 b['pr_at'] = time.time()
-        if 'verified_sha' in kv and (not same_sha(prev_vsha, kv['verified_sha']) or 'verified_at' not in b):
-            b['verified_at'] = time.time()
+            if st == 'pr' and b.get('findings_at') is not None:
+                b['pr_report_at'] = time.time()
+        if 'sha' in kv and st == 'pr' and b.get('findings_at') is not None and not same_sha(kv['sha'], b.get('findings_sha')):
+            b['pr_head'] = kv['sha']
+        if 'verified_sha' in kv:
+            if not same_sha(prev_vsha, kv['verified_sha']) or 'verified_at' not in b:
+                b['verified_at'] = time.time()
+            for k in ('findings_sha', 'findings_at', 'pr_report_at', 'pr_head'):
+                b.pop(k, None)
         if b.get('reason') and st != 'parked':
             raise Fail('reason=<reason> goes with status=parked only')
     update(store, name, change)
@@ -357,16 +373,39 @@ def cmd_note(store, name, field, path):
     update(store, name, lambda b: b.__setitem__(field, lines))
 
 
-def cmd_bump(store, name, field):
-    if field not in COUNTERS:
-        raise Usage(f'bump takes one of {", ".join(COUNTERS)}')
+def cmd_bump(store, name, args):
+    if not args or args[0] not in COUNTERS:
+        raise Usage('bump takes `pr_rounds [sha=<head>]` or `bounces`')
+    field, extra = args[0], args[1:]
+    explicit_sha = None
+    if extra:
+        if field != 'pr_rounds' or len(extra) != 1 or not extra[0].startswith('sha='):
+            raise Usage('bump takes `pr_rounds [sha=<head>]` or `bounces`')
+        explicit_sha = extra[0][len('sha='):]
+        if not explicit_sha or not SHA.fullmatch(explicit_sha):
+            raise Fail(f'bad value for sha: {explicit_sha}')
+    capped = []
 
     def change(b):
-        b[field] = int(b.get(field, 0)) + 1
+        cur = int(b.get(field, 0))
+        if field == 'pr_rounds' and cur >= 5:
+            b['pr_stopped'] = True
+            capped.append(cur)
+            return
         if field == 'pr_rounds':
-            b.pop('verified_sha', None)
-            b.pop('verified_at', None)
+            head = explicit_sha or b.get('verified_sha') or b.get('pr_head')
+            if not head:
+                raise Fail('bump pr_rounds needs a head SHA (no verified_sha or pr_head recorded); pass sha=<head>')
+            b[field] = cur + 1
+            b['findings_sha'] = head
+            b['findings_at'] = time.time()
+            for k in ('verified_sha', 'verified_at', 'pr_report_at', 'pr_head'):
+                b.pop(k, None)
+        else:
+            b[field] = cur + 1
     update(store, name, change)
+    if capped:
+        print(f'{name}: PR fix-round cap reached ({capped[0]} sends); do not send a 6th fix — leave the PR open (W4.4)')
 
 
 def cmd_stamp(store, name, kind):
@@ -376,6 +415,8 @@ def cmd_stamp(store, name, kind):
     def change(b):
         if kind == 'comment_sent' and b.get('status') != 'passed':
             raise Fail(f"stamp comment_sent needs status=passed ({b.get('status') or 'spec'})")
+        if kind == 'checked' and b.get('status') != 'merged':
+            raise Fail(f"stamp checked needs status=merged ({b.get('status') or 'spec'})")
         if kind == 'booked' and b.get('status') not in TERMINAL:
             raise Fail(f"stamp booked needs status=merged, closed or parked ({b.get('status') or 'spec'})")
         stamp(b, kind)
@@ -563,6 +604,10 @@ def is_booked(b):
     return any(k == 'booked' for k, _ in b.get('stamps') or [])
 
 
+def is_checked(b):
+    return any(k == 'checked' for k, _ in b.get('stamps') or [])
+
+
 def round_for_current(last_round, sha, spec_ready_time, comment_sent_time):
     """True when `last_round` is a completed round for the current `spec_ready` at `sha`.
     Old batch files without `at` on rounds fall back to the round-at-sha rule."""
@@ -681,9 +726,32 @@ def _next_step(b, limits, now, session=None):
         return _bcmd(*parts, session=session)
     name = b['batch']
     st = b.get('status') or 'spec'
+    tasks = b.get('tasks') or []
+    live_tasks = [t for t in tasks if t.get('live')]
+    live_workers = [t for t in live_tasks if t.get('kind') == 'worker']
+    live_chains = [t for t in live_tasks if t.get('kind') == 'chain']
+    live_reviewers = [t for t in live_tasks if t.get('kind') == 'reviewer']
     if st in TERMINAL:
         if is_booked(b):
             return ('done', status_cell(b), '')
+        if live_workers:
+            ids = ', '.join(t['id'] for t in live_workers)
+            return ('stop-task', f'{status_cell(b)}; stop live worker ({ids}) with hooks.py stopping, TaskStop, '
+                    'and task done', hcmd('stopping', name))
+        live_other = live_reviewers + live_chains
+        if live_other:
+            t = live_other[0]
+            return ('stop-task', f"{status_cell(b)}; TaskStop live {t['kind']} {t['id']} and mark done",
+                    bcmd('task', name, 'done', t['id']))
+        if st == 'merged' and limits.get('post_merge_check') and not is_checked(b):
+            pmc = limits['post_merge_check']
+            what = f'`{pmc}`' if isinstance(pmc, str) else 'post_merge_check'
+            return ('post-merge-check', f'{status_cell(b)}; run post_merge_check ({what}) on updated main '
+                    'and stamp checked when it passes (W4.7)', bcmd('stamp', name, 'checked'))
+        if st == 'closed':
+            return ('bookkeep', f'{status_cell(b)}; W5 bookkeeping not recorded — closed without merging, keep rows '
+                    'ready (replace done with append notes; after the bookkeeping PR that covers it is open)',
+                    bcmd('stamp', name, 'booked'))
         return ('bookkeep', f'{status_cell(b)}; W5 bookkeeping not recorded '
                 '(after the bookkeeping PR that covers it is open)', bcmd('stamp', name, 'booked'))
     if st not in STATUSES:
@@ -692,10 +760,6 @@ def _next_step(b, limits, now, session=None):
     spec_timeout = int(limits.get('spec_phase_timeout', 60))
     worker_timeout = int(limits.get('parallel_worker_timeout', 90))
     auto = bool(limits.get('auto', False))
-    tasks = b.get('tasks') or []
-    live_tasks = [t for t in tasks if t.get('live')]
-    live_chains = [t for t in live_tasks if t.get('kind') == 'chain']
-    live_reviewers = [t for t in live_tasks if t.get('kind') == 'reviewer']
     rounds = b.get('rounds') or []
     counted = [r for r in rounds if r.get('explore') != 'none']
     failed_rounds = [r for r in rounds if r.get('explore') == 'none']
@@ -757,6 +821,7 @@ def _next_step(b, limits, now, session=None):
         cs_time = last_stamp_time(b, 'comment_sent') if comment else None
         last_round_at = max((float(r['at']) for r in rounds if r.get('at') is not None), default=0.0)
         round_since = max(last_time, last_round_at)
+        round_chains = [x for x in tasks if x.get('kind') == 'chain' and float(x.get('added', 0)) >= round_since]
         round_reviewers = [x for x in tasks if x.get('kind') == 'reviewer' and float(x.get('added', 0)) >= round_since]
         passed_since = [x for x in round_reviewers if x.get('verdict')]
         slots, root_of, unreplaced_failed, exhausted_slots = reviewer_slots(round_reviewers)
@@ -789,8 +854,9 @@ def _next_step(b, limits, now, session=None):
                              'explore=none', 'crit=0', 'imp=0', 'minor=0'))
         last_round = rounds[-1] if rounds else None
         has_current_round = round_for_current(last_round, sha, last_time, cs_time)
-        round_open = ((not rounds or rounds[-1].get('at') is not None)
-                      and (not has_current_round or last_round.get('explore') == 'none'))
+        round_open = ((not has_current_round and (not rounds or rounds[-1].get('at') is not None or last_time > 0))
+                      or (has_current_round and last_round.get('explore') == 'none'
+                          and last_round.get('at') is not None))
         if round_open and retryable_failed:
             u = retryable_failed[0]
             return ('redispatch', f"reviewer {u['id']} produced no verdict; re-dispatch once with "
@@ -810,6 +876,12 @@ def _next_step(b, limits, now, session=None):
                     '(does not count)',
                     bcmd('add-round', name, f'r={len(rounds) + 1}', f'sha={sha}', 'entry=0',
                          'explore=none', 'crit=0', 'imp=0', 'minor=0'))
+        if round_open and passed_since:
+            return ('record-round', f'round {len(rounds) + 1} reviewer verdict in at {sha[:9]}; '
+                    'record the round with add-round (W3.5)', '')
+        if round_open and round_chains and not round_reviewers:
+            return ('dispatch-reviewer', f'round {len(rounds) + 1} chain done at {sha[:9]}; '
+                    'dispatch the read-only reviewer (W3.5 step 2b/2c)', '')
         if not has_current_round:
             if not comment:
                 if worker_time(b, now) >= spec_timeout * 60:
@@ -884,7 +956,7 @@ def _next_step(b, limits, now, session=None):
         if not pr:
             return ('unclear', 'status=pr without pr number', '')
         pr_rounds = int(b.get('pr_rounds', 0))
-        if pr_rounds >= 6:
+        if b.get('pr_stopped') or pr_rounds >= 6:
             if live_reviewers:
                 ids = ', '.join(t['id'] for t in live_reviewers)
                 return ('stop', f'PR #{pr} reached fix-round cap ({pr_rounds} rounds); TaskStop live reviewer '
@@ -911,7 +983,28 @@ def _next_step(b, limits, now, session=None):
             desc = ', '.join(f"reviewer:{t['id']}" for t in live_reviewers)
             return ('wait', f'PR #{pr} W4.2b reviewer still running ({desc})', '')
         vsha = b.get('verified_sha')
+        if vsha and same_sha(vsha, b.get('findings_sha')):
+            vsha = None
         if not vsha:
+            findings_at = b.get('findings_at')
+            findings_sha = b.get('findings_sha')
+            pr_report_at = b.get('pr_report_at')
+            pr_head = b.get('pr_head')
+            got_new_report = pr_report_at is not None and findings_at is not None and float(pr_report_at) >= float(findings_at)
+            got_new_head = bool(pr_head and (not findings_sha or not same_sha(pr_head, findings_sha)))
+            if findings_at is not None and not got_new_report and not got_new_head:
+                workers = [t for t in tasks if t.get('kind') == 'worker']
+                if workers and not any(t.get('live') for t in workers):
+                    return ('check-worker', f'PR #{pr} findings sent (round {pr_rounds}) with no live worker; '
+                            'launch or resume worker (W4.4) or reconcile PR state', bcmd('reconcile', name))
+                elapsed = max(0.0, now - float(findings_at))
+                rem = max(0, worker_timeout * 60 - int(elapsed))
+                if rem == 0:
+                    return ('check-worker', f'PR #{pr} findings sent {minutes(elapsed)} ago (>= {worker_timeout}m '
+                            'parallel_worker_timeout); check on the worker or reconcile PR state', bcmd('reconcile', name))
+                head_note = f' for {findings_sha[:9]}' if findings_sha else ''
+                return ('wait', f'PR #{pr} findings sent{head_note} (round {pr_rounds}); wait for worker report '
+                        f'or new head ({minutes(rem)} left)', '')
             return ('verify', f'PR #{pr} head not verified yet; check CI, bots, threads and mergeStateStatus (W4.1), '
                     'then set verified_sha',
                     f'gh pr view {pr} --json headRefOid,mergeStateStatus,statusCheckRollup')
@@ -920,6 +1013,14 @@ def _next_step(b, limits, now, session=None):
         if len(prior_failed) >= 2 and not passed_reviewers:
             return ('stop', f'PR #{pr} W4.2b reviewer failed twice at {vsha[:9]}; leave PR open with a note and list '
                     'it in the run report (W4.2b)', '')
+        if len(prior_failed) == 1 and not passed_reviewers:
+            return ('redispatch', f"PR #{pr} W4.2b reviewer {prior_failed[0]['id']} produced no verdict at {vsha[:9]}; "
+                    're-dispatch once (W4.2b)', '')
+        if passed_reviewers:
+            next_phase = 'W4.6 merge and reconcile' if auto else 'W4.5 human approval'
+            return ('finish-pr', f'PR #{pr} W4.2b verdict in at {vsha[:9]}; if clean, run the spec round first when an '
+                    'accepted deviation adds a file outside the outline or changes acceptance (W4.2b), then W4.3 surface '
+                    f'check, then {next_phase} (else W4.4 findings)', '')
         if auto:
             return ('audit', f'PR #{pr} verified at {vsha[:9]}; run W4.2 diff audit, W4.2b verifier, W4.3 surface '
                     'check, then W4.6 merge and reconcile', '')
@@ -939,10 +1040,12 @@ def next_limits(store):
             if best is None or float(m.get('touched', 0)) > float(best.get('touched', 0)):
                 best = m
     auto = bool(best) and bool({'loop', '--auto-merge'} & set(str(best.get('args') or '').split()))
+    pmc = conf.get('post_merge_check')
     return {
         'spec_review_rounds': int(conf.get('spec_review_rounds') or cfg.DEFAULTS['spec_review_rounds']),
         'spec_phase_timeout': int(conf.get('spec_phase_timeout') or cfg.DEFAULTS['spec_phase_timeout']),
         'parallel_worker_timeout': int(conf.get('parallel_worker_timeout') or cfg.DEFAULTS['parallel_worker_timeout']),
+        'post_merge_check': pmc if isinstance(pmc, str) and pmc.strip() else '',
         'auto': auto,
     }
 
@@ -951,11 +1054,13 @@ def format_next(name, action, why, cmd):
     return f'{name}  {action}: {why}' + (f'  | {cmd}' if cmd else '')
 
 
-def cmd_next(store, args, explicit_session=False):
+def cmd_next(store, args):
     if len(args) > 1 or any(a.startswith('-') for a in args):
         raise Usage('next takes at most one batch')
     limits, now = next_limits(store), time.time()
-    session = store.sid if explicit_session or store.sid != default_session(store.dirs) else None
+    env_sid = os.environ.get('FOREMAN_SESSION')
+    env_canon = canonical(store.dirs, env_sid) if env_sid and NAME.fullmatch(env_sid) else None
+    session = None if env_canon == store.sid else store.sid
     same_session = store.sid == invoking_session(store.dirs)
 
     def decide(b):
@@ -1031,6 +1136,7 @@ def reconcile_one(store, b, dry_run):
             raise Fail('unexpected gh pr view JSON')
         new_status = PR_STATE.get(str(data.get('state', '')).upper())
         num = pr_number(data.get('number'))
+        head_oid = data.get('headRefOid')
         if not new_status or not num:
             raise Fail('unexpected gh pr view JSON')
     elif old_branch:
@@ -1059,16 +1165,25 @@ def reconcile_one(store, b, dry_run):
             return
         new_status = PR_STATE.get(str(kept[0].get('state', '')).upper())
         num = pr_number(kept[0].get('number'))
+        head_oid = kept[0].get('headRefOid')
         if not new_status or not num:
             raise Fail('unexpected gh pr list JSON')
     else:
         print(f'{name}  left: no branch or pr')
         return
-    if old_status == new_status and old_pr == num:
+    new_head = (old_status == new_status == 'pr' and old_pr == num
+                and b.get('findings_at') is not None and bool(b.get('findings_sha'))
+                and isinstance(head_oid, str) and bool(SHA.fullmatch(head_oid))
+                and not same_sha(head_oid, b.get('findings_sha'))
+                and not same_sha(head_oid, b.get('pr_head')))
+    if old_status == new_status and old_pr == num and not new_head:
         print(f'{name}  unchanged  PR #{num}')
         return
     if dry_run:
-        print(f'{name}  would: {old_status} -> {new_status}  PR #{num}')
+        if new_head:
+            print(f'{name}  would: new head {head_oid[:9]}  PR #{num}')
+        else:
+            print(f'{name}  would: {old_status} -> {new_status}  PR #{num}')
         return
     with store.lock():
         cur = store.read(name + '.json')
@@ -1084,6 +1199,14 @@ def reconcile_one(store, b, dry_run):
             diffs.append(f"branch {old_branch} -> {cur.get('branch')}")
         if diffs:
             print(f"{name}  changed, skipped ({', '.join(diffs)})")
+            return
+        if new_head:
+            if cur.get('findings_at') is None or same_sha(head_oid, cur.get('findings_sha')):
+                print(f'{name}  changed, skipped (findings cleared)')
+                return
+            cur['pr_head'] = head_oid
+            store.write(name + '.json', cur)
+            print(f'{name}  new head {head_oid[:9]}  PR #{num}')
             return
         if cur.get('status') != 'pr' and new_status == 'pr':
             cur['pr_at'] = time.time()
@@ -1108,6 +1231,7 @@ def cmd_reconcile(store, args):
             names.append(a)
     if len(names) > 1 or (all_flag and names):
         raise Usage('reconcile takes at most one batch, or --all')
+    had_error = False
     if names:
         if not NAME.fullmatch(names[0]):
             raise Usage(f'bad batch name: {names[0]}')
@@ -1116,10 +1240,22 @@ def cmd_reconcile(store, args):
             raise Fail(f'no batch {names[0]} in session {store.sid}')
         targets = [(store, b)]
     elif all_flag:
-        targets = [(s, b) for s in all_stores(store.main, store.dirs) for b in s.all_batches()]
+        targets = []
+        for s in all_stores(store.main, store.dirs):
+            for n in s.batch_names():
+                try:
+                    b = s.read(n + '.json')
+                except Fail as e:
+                    print(f'batches.py: reconcile {n} (session {s.sid}): {e}', file=sys.stderr)
+                    had_error = True
+                    continue
+                if not isinstance(b, dict) or not b.get('batch'):
+                    print(f'batches.py: reconcile {n} (session {s.sid}): corrupt batch state', file=sys.stderr)
+                    had_error = True
+                    continue
+                targets.append((s, b))
     else:
         targets = [(store, b) for b in store.batches()]
-    had_error = False
     for s, b in targets:
         if b.get('status') not in ('released', 'pr'):
             continue
@@ -1265,7 +1401,7 @@ def run(argv):
     if cmd == 'show':
         return cmd_show(store, rest)
     if cmd == 'next':
-        return cmd_next(store, rest, explicit_session=given is not None)
+        return cmd_next(store, rest)
     if cmd == 'reconcile':
         return cmd_reconcile(store, rest)
     if cmd == 'table':
@@ -1279,9 +1415,11 @@ def run(argv):
         return cmd_add_round(store, name, more)
     if cmd == 'task':
         return cmd_task(store, name, more)
+    if cmd == 'bump':
+        return cmd_bump(store, name, more)
     if len(more) != (2 if cmd == 'note' else 1):
         raise Usage(f'{cmd} takes {"a field and a file" if cmd == "note" else "one argument"}')
-    return {'note': cmd_note, 'bump': cmd_bump, 'stamp': cmd_stamp}[cmd](store, name, *more)
+    return {'note': cmd_note, 'stamp': cmd_stamp}[cmd](store, name, *more)
 
 
 def main(argv):

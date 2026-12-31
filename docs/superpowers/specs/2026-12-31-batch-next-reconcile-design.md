@@ -13,9 +13,10 @@ Add `merged` and `closed`, both terminal, both needing `pr`. `set <batch> status
 `status_cell`: `PR #<n> merged` / `PR #<n> closed`. Every reader of status (hooks.py, hooks/status.mjs, tables) must
 treat them as finished; the band counts `merged` separately. They add no `ended` stamp (that closes the spec clock).
 
-Add stamp kind `booked` (`batches.py stamp <batch> booked`) to record that W5 bookkeeping covers a finished batch.
-Refused unless status is `merged`, `closed` or `parked`. `booked` must not affect worker time, the spec clock,
-comment-round detection or the tables.
+Add stamp kind `checked` (`batches.py stamp <batch> checked`, refused unless status is `merged`) to record that W4.7
+`post_merge_check` passed on updated `main`, and `booked` (`batches.py stamp <batch> booked`) to record that W5
+bookkeeping covers a finished batch. `booked` is refused unless status is `merged`, `closed` or `parked`. Neither
+affects worker time, the spec clock, comment-round detection or the tables.
 
 ## `batches.py reconcile [<batch>] [--all] [--dry-run]`
 - Scope: the current run's batches; `--all` covers every session of this repo; a batch name covers one.
@@ -23,7 +24,9 @@ comment-round detection or the tables.
 - With a recorded `pr`: `gh pr view <n> --json number,state,headRefName,headRefOid`. Otherwise by `branch`:
   `gh pr list --head <branch> --state all --json number,state,createdAt,headRefOid,isCrossRepository`, dropping
   cross-repository PRs and PRs created before the batch name's time.
-- Exactly one PR: OPEN -> `pr`, MERGED -> `merged`, CLOSED -> `closed`, and record `pr`. None: leave it, say "no PR".
+- Exactly one PR: OPEN -> `pr`, MERGED -> `merged`, CLOSED -> `closed`, and record `pr`. For an open `pr` batch with
+  `findings_at` and `findings_sha` set, a different `headRefOid` records `pr_head` and reports `new head <sha>` so
+  `next` moves from `wait` back to `verify`. None: leave it, say "no PR".
   More than one: leave it, name them all ("ambiguous"). No branch and no pr: leave it, say so.
 - A failed, timed-out or unparsable `gh` call changes nothing for that batch, is named on stderr, and makes the exit
   code 1 after the other batches are done. It is never read as "no PR".
@@ -35,8 +38,8 @@ comment-round detection or the tables.
 ## `batches.py next [<batch>]`
 Read-only. One line per unfinished batch of the current run: `<batch>  <action>: <why>  | <exact command>`. The decision
 is a pure function `next_step(b, limits, now)` with no I/O or clock of its own, returning (action, why, command), so it is
-tested state by state. `limits` comes from the config (`spec_review_rounds`, `spec_phase_timeout`,
-`parallel_worker_timeout`). It must follow SKILL.md W3.5-W4 exactly; that text is the source of truth.
+tested state by state. `limits` comes from the config (`spec_review_rounds`, `spec_phase_timeout`, `parallel_worker_timeout`,
+`post_merge_check`). It must follow SKILL.md W3.5-W4 exactly; that text is the source of truth.
 
 Supporting timestamps and state transitions (all optional on read so old batch files still load):
 - `add-round` stamps `at` (epoch seconds) on the round record.
@@ -44,12 +47,19 @@ Supporting timestamps and state transitions (all optional on read so old batch f
   and `task <batch> done <id>` stamps `done_at` (epoch seconds) on the task; unmarked reviewers whose predecessor has
   `done_at <= added` (or no `done_at`, for old files) share that slot, while overlapping reviewers (`done_at > added`)
   each keep their own slot and single re-dispatch even when both fail before either is replaced.
-- `set` stamps `verified_at` when `verified_sha` is set to a new SHA (or first set), and `pr_at` when status transitions
-  to `pr` (`reconcile` stamps `pr_at` on `released -> pr` too).
-- `bump <batch> pr_rounds` (findings sent back) clears `verified_sha` and `verified_at` so `next` returns to `verify`;
-  setting `status=pr` again does not restore them.
+- `set` stamps `verified_at` when `verified_sha` is set to a new SHA (or first set), refuses a `verified_sha` equal to
+  `findings_sha`, clears `findings_sha`/`findings_at`/`pr_report_at`/`pr_head` on a new `verified_sha`, stamps `pr_at`
+  when status transitions to `pr` (`reconcile` stamps `pr_at` on `released -> pr` too), stamps `pr_report_at` when
+  `status=pr` is set while `findings_at` is set, and sets `pr_head` when `sha=` is set on a `pr` batch with
+  `findings_at` and a different SHA.
+- `bump <batch> pr_rounds [sha=<head>]` (findings sent back) records `findings_sha` (explicit `sha=<head>` wins, else
+  `verified_sha`, else `pr_head`; refused if none is known, telling the caller to pass `sha=<head>`) and `findings_at`,
+  clears `verified_sha`, `verified_at`, `pr_report_at` and `pr_head` so `next` waits for a new report or head (and
+  setting `status=pr` again does not restore `verified_sha`), and at 5 sends sets `pr_stopped` instead of incrementing
+  to 6.
 
 Branches (at least):
+  The rejected head can be verified again only after a new report (`set status=pr` again): a check can recover without a commit.
 - spec, never sent: finish the launch. Worker working (last clock stamp `sent` or `comment_sent`): wait, or park
   `timed-out` at 0 remaining (`comment-failed` at `parallel_worker_timeout` in a comment round).
 - `spec_ready`:
@@ -65,7 +75,9 @@ Branches (at least):
   - Only a round at `sha` recorded after `spec_ready` (and after `comment_sent` when in a comment round) counts as the
     current round — a comment round never reuses the original pass even at the same SHA. Old files without `at` fall back
     to the round-at-sha rule.
-  - With no current round (and none running): outside a comment round, if worker time is already >= `spec_phase_timeout`
+  - With no current round (and none running): if an open round already has a reviewer verdict return `record-round`
+    (`add-round`), and if its chain finished with no reviewer yet return `dispatch-reviewer` (W3.5 step 2b/2c), resuming
+    the round instead of restarting `review`. Otherwise, outside a comment round, if worker time is already >= `spec_phase_timeout`
     park `timed-out` (and already-exhausted `spec_review_rounds` / `failed_rounds` park `no-pass` / `review-failed`)
     rather than starting `review`. Otherwise `review` (pre-checks, then round r).
   - With a current round: pass (`explore=pass`, `crit=imp=0`) -> `set status=passed` (a pass already returned by a round
@@ -78,21 +90,26 @@ Branches (at least):
 - `passed`: release (auto) or hold for the checkpoint (manual).
 - `released`: wait for the report, or `reconcile`.
 - `pr`:
-  - First, `pr_rounds >= 6` -> `stop` before the reviewer and verification branches, whatever `verified_sha` says, naming
-    any live reviewer in the reason (with `task done`) so it gets stopped.
+  - First, `pr_stopped` (recorded by `bump` at 5) or `pr_rounds >= 6` -> `stop` before the reviewer and verification
+    branches, whatever `verified_sha` says, naming any live reviewer in the reason (with `task done`) so it gets stopped.
   - Live W4.2b reviewer: verdict -> `stop-task`; >= 20 minutes without verdict -> re-dispatch once **per PR head**,
     counting failed reviewers added since `verified_at` (old files without `verified_at`: since `pr_at` / `pr` / `ended`
     stamp, else all non-live reviewers without a verdict). A re-dispatched PR reviewer that also passes 20 minutes with
     no verdict (or two failed reviewers at that head) -> `stop`: leave the PR open with a note and list it in the run
     report. Otherwise wait.
-  - Otherwise verify the head (`verified_sha` unset) or audit (`verified_sha` set).
-- `merged`, `closed`, `parked`: until `booked` is stamped, list as `bookkeep: <status cell>; W5 bookkeeping not recorded
-  (after the bookkeeping PR that covers it is open)` with `batches.py stamp <batch> booked`; once stamped `booked`,
-  return `done` and omit from the multi-batch listing.
+  - Otherwise, if `verified_sha` is unset (or matches `findings_sha`): while `findings_at` is set with neither a new
+    report (`pr_report_at >= findings_at`) nor a new head (`pr_head != findings_sha`), `wait` (or `check-worker` with
+    `reconcile` when no worker is live or `parallel_worker_timeout` has elapsed); else `verify`. When `verified_sha` is
+    set and no reviewer is live, resume the W4.2b round: one failed reviewer with no verdict -> `redispatch` once; a
+    verdict already in -> `finish-pr` (the deviation spec round when W4.2b needs one, W4.3 surface check, then W4.5/W4.6, else W4.4 findings); else `audit`.
+- `merged`, `closed`, `parked`: once stamped `booked`, return `done` and omit from the multi-batch listing. Otherwise
+  stop any live worker/reviewer/chain (`stop-task`) first; then for `merged` when `post_merge_check` is configured and
+  `checked` is not stamped, return `post-merge-check` (`batches.py stamp <batch> checked`); otherwise `bookkeep`
+  (`batches.py stamp <batch> booked`, noting for `closed` to keep rows `ready` by replacing `done` with `append` notes).
 A state the table does not cover prints `unclear` with the reason. Never guess, and never print a command that merges.
-When `--session` was passed explicitly or the resolved session differs from what a bare command would resolve to, every
-suggested `batches.py` command (and the compaction re-orientation in `hooks.py` when its session is not the default)
-appends `--session <id>` in the trailing position accepted by both `batches.py` and `script_allow`; any suggested
+Unless `FOREMAN_SESSION` already resolves to the target session (or, in `hooks.py` compaction re-orientation,
+`CLAUDE_ENV_FILE` exported the session id), every suggested `batches.py` command appends `--session <id>` in the
+trailing position accepted by both `batches.py` and `script_allow`; any suggested
 `hooks.py` command (which always acts on the invoking session and has no `--session` option) is omitted when the
 resolved session is not the invoking one (or when several live runs and no `FOREMAN_SESSION` make that a guess), keeping the action and noting in the reason that it must be run from session
 `<id>`.

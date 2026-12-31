@@ -206,18 +206,102 @@ class CommandTest(Base):
         self.assertEqual(b1['verified_sha'], SHA1)
         self.assertIsInstance(b1.get('verified_at'), (int, float))
         self.assertIn('  audit: ', self.ok('next', self.b1))
-        # bump pr_rounds (findings sent back) clears verified_sha -> next goes back to verify
+        # bump pr_rounds (findings sent back) remembers findings_sha/findings_at, clears verified_sha -> next waits
         self.ok('bump', self.b1, 'pr_rounds')
         b2 = self.show(self.b1)
         self.assertEqual(b2['pr_rounds'], 1)
+        self.assertEqual(b2.get('findings_sha'), SHA1)
+        self.assertIsInstance(b2.get('findings_at'), (int, float))
         self.assertNotIn('verified_sha', b2)
         self.assertNotIn('verified_at', b2)
-        self.assertIn('  verify: ', self.ok('next', self.b1))
-        # setting status=pr again does not restore verified_sha
+        self.assertIn('  wait: ', self.ok('next', self.b1))
+        # setting verified_sha to the head that had findings (full or abbreviated) is refused
+        self.assertIn('had findings', self.refused('set', self.b1, 'verified_sha=' + SHA1))
+        self.assertIn('had findings', self.refused('set', self.b1, 'verified_sha=' + SHA1[:12]))
+        # setting status=pr again records a new report without restoring verified_sha -> next moves to verify
         self.ok('set', self.b1, 'status=pr', 'pr=42')
         b3 = self.show(self.b1)
         self.assertNotIn('verified_sha', b3)
         self.assertIn('  verify: ', self.ok('next', self.b1))
+        # a different head is accepted -> audit (the same head after a new report: see the next test)
+        self.ok('set', self.b1, 'verified_sha=' + SHA2)
+        self.assertIn('  audit: ', self.ok('next', self.b1))
+
+    def test_bump_pr_rounds_explicit_sha_precedence_and_refusal(self):
+        sha3 = 'c' * 40
+        # First report with red CI: neither verified_sha nor pr_head is set (even if spec-phase sha is set)
+        self.ok('set', self.b1, 'status=pr', 'pr=42', 'sha=' + SHA1)
+        err = self.refused('bump', self.b1, 'pr_rounds')
+        self.assertIn('sha=<head>', err)
+        b0 = self.show(self.b1)
+        self.assertEqual(b0['pr_rounds'], 0)
+        self.assertNotIn('findings_sha', b0)
+        self.assertNotIn('findings_at', b0)
+        # Bad sha values are refused (exit 1); bad argument shapes are usage errors (exit 2)
+        for bad in ('sha=', 'sha=xyz', 'sha=ABCDEF1', 'sha=' + SHA1 + '\n'):
+            self.assertIn('bad value for sha', self.refused('bump', self.b1, 'pr_rounds', bad), bad)
+        for bad_args in (('bump', self.b1, 'pr_rounds', 'other=' + SHA1),
+                         ('bump', self.b1, 'pr_rounds', 'sha=' + SHA1, 'extra'),
+                         ('bump', self.b1, 'bounces', 'sha=' + SHA1)):
+            self.assertEqual(self.run_cli(*bad_args, '--session', 'S1').returncode, 2, bad_args)
+        self.assertEqual(self.show(self.b1)['pr_rounds'], 0)
+        # Explicit sha=<head> records findings_sha and blocks verifying that rejected head
+        self.ok('bump', self.b1, 'pr_rounds', 'sha=' + SHA1)
+        b1 = self.show(self.b1)
+        self.assertEqual((b1['pr_rounds'], b1.get('findings_sha')), (1, SHA1))
+        self.assertIsInstance(b1.get('findings_at'), (int, float))
+        self.assertIn('had findings', self.refused('set', self.b1, 'verified_sha=' + SHA1))
+        self.assertIn('had findings', self.refused('set', self.b1, 'verified_sha=' + SHA1[:12]))
+        nxt = self.ok('next', self.b1)
+        self.assertIn('  wait: ', nxt)
+        self.assertIn(SHA1[:9], nxt)
+        # A red or missing check can recover at the same head: after the worker's new report it can be verified again
+        self.ok('set', self.b1, 'status=pr', 'pr=42')
+        self.assertIn('  verify: ', self.ok('next', self.b1))
+        self.ok('set', self.b1, 'verified_sha=' + SHA1)
+        self.assertEqual(self.show(self.b1).get('verified_sha'), SHA1)
+        self.assertIn('  audit: ', self.ok('next', self.b1))
+        # Precedence 1: explicit sha wins over both verified_sha and pr_head
+        self.put(self.b2, status='pr', pr=43, verified_sha=SHA1, pr_head=SHA2)
+        self.ok('bump', self.b2, 'pr_rounds', 'sha=' + sha3)
+        b2 = self.show(self.b2)
+        self.assertEqual((b2['pr_rounds'], b2.get('findings_sha')), (1, sha3))
+        self.assertNotIn('verified_sha', b2)
+        self.assertNotIn('pr_head', b2)
+        # Precedence 2: without explicit sha, verified_sha wins over pr_head
+        self.put(self.b2, status='pr', pr=43, pr_rounds=1, verified_sha=SHA1, pr_head=SHA2)
+        self.ok('bump', self.b2, 'pr_rounds')
+        self.assertEqual(self.show(self.b2).get('findings_sha'), SHA1)
+        # Precedence 3: without explicit sha or verified_sha, pr_head is used
+        self.put(self.b2, status='pr', pr=43, pr_rounds=2, pr_head=SHA2)
+        self.ok('bump', self.b2, 'pr_rounds')
+        b2_3 = self.show(self.b2)
+        self.assertEqual((b2_3['pr_rounds'], b2_3.get('findings_sha')), (3, SHA2))
+        self.assertNotIn('pr_head', b2_3)
+        # After clearing verified_sha and pr_head, a bare bump is refused again
+        self.assertIn('sha=<head>', self.refused('bump', self.b2, 'pr_rounds'))
+        self.assertEqual(self.show(self.b2)['pr_rounds'], 3)
+
+    def test_bump_pr_rounds_cap_at_5_records_stop_and_keeps_verify_after_5th_send(self):
+        self.ok('set', self.b1, 'status=pr', 'pr=42')
+        for r in range(1, 6):
+            out = self.ok('bump', self.b1, 'pr_rounds', 'sha=' + SHA1)
+            self.assertEqual(self.show(self.b1)['pr_rounds'], r)
+            self.assertFalse(self.show(self.b1).get('pr_stopped'))
+            self.assertEqual(out.strip(), '')
+        # After the 5th send, verify and audit still work (pr_rounds=5 is NOT stopped yet)
+        self.ok('set', self.b1, 'verified_sha=' + SHA2)
+        self.assertIn('  audit: ', self.ok('next', self.b1))
+        # Round 6 finding: bump at 5 does NOT go to 6, records the stop, says to leave PR open (W4.4)
+        out6 = self.ok('bump', self.b1, 'pr_rounds', 'sha=' + SHA2)
+        b6 = self.show(self.b1)
+        self.assertEqual(b6['pr_rounds'], 5)
+        self.assertTrue(b6.get('pr_stopped'))
+        self.assertIn('leave the PR open', out6)
+        self.assertIn('W4.4', out6)
+        nxt = self.ok('next', self.b1)
+        self.assertIn('  stop: ', nxt)
+        self.assertIn('W4.4', nxt)
 
     def test_status_pr_needs_a_pr_number(self):
         self.assertIn('status=pr needs pr=<n> in the same call', self.refused('set', self.b1, 'status=pr'))
@@ -284,6 +368,29 @@ class CommandTest(Base):
         self.assertEqual(before_cp, after_cp)
         self.assertEqual(before_rp, after_rp)
 
+    def test_checked_stamp_refusals_acceptance_and_invariance(self):
+        # refused before batch exists (spec) and for every non-merged status (including closed and parked)
+        self.assertIn('stamp checked needs', self.refused('stamp', self.b1, 'checked'))
+        for st, extra in (
+            ('spec', ()),
+            ('review', ()),
+            ('pr', ('pr=12',)),
+            ('closed', ('pr=12',)),
+            ('parked', ('reason=no-pass',)),
+        ):
+            b = name_at(self.t0 + 120, f'w1{st[0]}')
+            self.ok('set', b, f'status={st}', *extra)
+            self.assertIn('stamp checked needs', self.refused('stamp', b, 'checked'), st)
+        # accepted for merged; does not affect checkpoint or report tables
+        self.ok('set', self.b1, 'status=merged', 'pr=713')
+        store = self.store()
+        before_cp = batches.render_checkpoint(store, batches.wave_of(self.b1), store.batches())
+        before_rp = batches.render_report(store, store.batches())
+        self.ok('stamp', self.b1, 'checked')
+        self.assertIn('checked', [k for k, _ in self.show(self.b1)['stamps']])
+        self.assertEqual(before_cp, batches.render_checkpoint(store, batches.wave_of(self.b1), store.batches()))
+        self.assertEqual(before_rp, batches.render_report(store, store.batches()))
+
     def test_task_add_reviewer_replaces_marker(self):
         self.ok('task', self.b1, 'add', 'worker', 'fw-' + self.b1)
         self.ok('task', self.b1, 'add', 'reviewer', 'rev-1')
@@ -345,13 +452,13 @@ class CommandTest(Base):
             self.assertEqual(sorted(left), sorted([self.b1 + '.json'] + (['.lock'] if d == 0 else [])))
 
     def test_concurrent_calls_all_land(self):
-        procs = [subprocess.Popen([sys.executable, BATCHES, 'bump', self.b1, 'pr_rounds', '--session', 'S1'],
+        procs = [subprocess.Popen([sys.executable, BATCHES, 'bump', self.b1, 'bounces', '--session', 'S1'],
                                   cwd=self.work, env=self.env) for _ in range(12)]
         procs += [subprocess.Popen([sys.executable, BATCHES, 'set', self.b1, kv, '--session', 'S1'], cwd=self.work,
                                    env=self.env) for kv in ('rows=IB-1', 'owned=app.py')]
         self.assertEqual([p.wait() for p in procs], [0] * 14)
         b = self.show(self.b1)
-        self.assertEqual((b['pr_rounds'], b['rows'], b['owned']), (12, 'IB-1', 'app.py'))
+        self.assertEqual((b['bounces'], b['rows'], b['owned']), (12, 'IB-1', 'app.py'))
 
     def test_a_worktree_cwd_writes_the_main_checkouts_state(self):
         subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-q', '--allow-empty', '-m', 'i'],
@@ -474,6 +581,16 @@ class ScopeTest(Base):
         self.assertIn(self.b1, self.ok('show'))
         os.remove(os.path.join(self.dirs[0], 'runs', 'S1.json'))   # no live marker: the whole session
         self.assertEqual([b['batch'] for b in self.store().batches()], [old, self.b1])
+
+    def test_corrupt_old_batch_does_not_break_current_run_reads(self):
+        old = name_at(self.t0 - 7200, 'w1a')
+        write(self.file(old), '{corrupt json')
+        self.put(self.b1, status='spec')
+        self.assertEqual([b['batch'] for b in self.store().batches()], [self.b1])
+        self.assertIn(self.b1, self.ok('show'))
+        self.assertIn(self.b1, self.ok('next'))
+        self.assertIn(self.b1, self.ok('table', 'report'))
+        self.assertEqual(self.ok('reconcile'), '')
 
 
 class TableTest(Base):
@@ -762,6 +879,30 @@ esac''')
         self.assertEqual(state.read_json(self.file(old, sid='S1'))['status'], 'merged')
         self.assertEqual(state.read_json(self.file(other, sid='S2'))['status'], 'closed')
 
+    def test_reconcile_all_reports_and_skips_unreadable_files(self):
+        after = self.iso_at(self.t0 + 600)
+        old_bad = name_at(self.t0 - 7200, 'w1a')
+        s2_bad = name_at(self.t0 - 7200, 'w1b')
+        s2_ok = name_at(self.t0 - 7200, 'w1c')
+        write(self.file(old_bad, sid='S1'), '{not valid json')
+        write(self.file(s2_bad, sid='S2'), '["not-a-dict"]')
+        self.put(self.b1, status='released', branch='feat-ok1')
+        self.put(s2_ok, sid='S2', status='released', branch='feat-ok2')
+        self.set_gh(f'''
+case "$4" in
+  feat-ok1) echo '[{{"number":71,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+  feat-ok2) echo '[{{"number":72,"state":"CLOSED","createdAt":"{after}","headRefOid":"{SHA1}","isCrossRepository":false}}]' ;;
+  *) exit 2 ;;
+esac''')
+        p = self.run_cli('reconcile', '--all', '--session', 'S1')
+        self.assertEqual(p.returncode, 1)
+        self.assertIn(old_bad, p.stderr)
+        self.assertIn(s2_bad, p.stderr)
+        self.assertIn(f'{self.b1}  released -> merged  PR #71', p.stdout)
+        self.assertIn(f'{s2_ok}  released -> closed  PR #72', p.stdout)
+        self.assertEqual(self.show(self.b1)['status'], 'merged')
+        self.assertEqual(state.read_json(self.file(s2_ok, sid='S2'))['status'], 'closed')
+
     def test_status_changed_meanwhile_does_not_overwrite_and_gh_runs_unlocked(self):
         after = self.iso_at(self.t0 + 600)
         self.put(self.b1, status='released', branch='feat-race')
@@ -807,6 +948,41 @@ echo '[{{"number":61,"state":"MERGED","createdAt":"{after}","headRefOid":"{SHA1}
         self.assertEqual(self.run_cli('reconcile', self.b1, self.b2, '--session', 'S1').returncode, 2)
         self.assertIn('no batch', self.refused('reconcile', 'missing-batch'))
 
+    def test_reconcile_records_new_head_after_findings_and_ignores_same_head(self):
+        self.put(self.b1, status='pr', pr=42, branch='feat-fix', pr_rounds=1,
+                 findings_sha=SHA1, findings_at=time.time() - 60)
+        # Same head as findings_sha -> still unchanged, next still waits
+        self.set_gh(f'echo \'{{"number":42,"state":"OPEN","headRefName":"feat-fix","headRefOid":"{SHA1}"}}\'')
+        p1 = self.run_cli('reconcile', self.b1, '--session', 'S1')
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertIn('unchanged', p1.stdout)
+        self.assertIn('  wait: ', self.ok('next', self.b1))
+        # Different head pushed -> reconcile records pr_head, next moves to verify
+        self.set_gh(f'echo \'{{"number":42,"state":"OPEN","headRefName":"feat-fix","headRefOid":"{SHA2}"}}\'')
+        p2 = self.run_cli('reconcile', self.b1, '--session', 'S1')
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn(SHA2[:9], p2.stdout)
+        self.assertEqual(self.show(self.b1).get('pr_head'), SHA2)
+        self.assertIn('  verify: ', self.ok('next', self.b1))
+
+    def test_reconcile_recognises_new_head_after_first_report_red_ci_bump_with_sha(self):
+        self.ok('set', self.b1, 'status=pr', 'pr=42', 'branch=feat-fix')
+        self.ok('bump', self.b1, 'pr_rounds', 'sha=' + SHA1)
+        self.assertIn('had findings', self.refused('set', self.b1, 'verified_sha=' + SHA1))
+        # Still on rejected head -> unchanged, next waits
+        self.set_gh(f'echo \'{{"number":42,"state":"OPEN","headRefName":"feat-fix","headRefOid":"{SHA1}"}}\'')
+        p1 = self.run_cli('reconcile', self.b1, '--session', 'S1')
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertIn('unchanged', p1.stdout)
+        self.assertIn('  wait: ', self.ok('next', self.b1))
+        # Worker pushes new head -> reconcile records pr_head, next moves to verify
+        self.set_gh(f'echo \'{{"number":42,"state":"OPEN","headRefName":"feat-fix","headRefOid":"{SHA2}"}}\'')
+        p2 = self.run_cli('reconcile', self.b1, '--session', 'S1')
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn(SHA2[:9], p2.stdout)
+        self.assertEqual(self.show(self.b1).get('pr_head'), SHA2)
+        self.assertIn('  verify: ', self.ok('next', self.b1))
+
 
 class NextStepTest(unittest.TestCase):
     """Every branch of the pure function batches.next_step(b, limits, now)."""
@@ -851,6 +1027,68 @@ class NextStepTest(unittest.TestCase):
         action, why, cmd = self.step(b2, now=2100)
         self.assertEqual(action, 'review')
         self.assertIn('round 2', why)
+
+    def test_round_in_progress_is_resumed_not_restarted(self):
+        base = self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]])
+        # 1. Chain task done, no reviewer dispatched yet -> dispatch the read-only reviewer (W3.5 step b/c)
+        b_chain_done = dict(base, tasks=[
+            {'kind': 'worker', 'id': 'fw-' + self.B, 'added': 1000, 'verdict': False, 'live': True},
+            {'kind': 'chain', 'id': 'bg1', 'added': 1600, 'done_at': 1800, 'verdict': False, 'live': False},
+        ])
+        action, why, cmd = self.step(b_chain_done, now=1900)
+        self.assertEqual((action, cmd), ('dispatch-reviewer', ''))
+        self.assertIn('read-only reviewer', why.lower())
+        self.assertNotIn('pre-check', why.lower())
+        # 2. Reviewer verdict in (marked done) and round not recorded yet -> record the round (add-round)
+        b_verdict_in = dict(base, tasks=[
+            {'kind': 'chain', 'id': 'bg1', 'added': 1600, 'done_at': 1800, 'verdict': False, 'live': False},
+            {'kind': 'reviewer', 'id': 'ag1', 'added': 1850, 'done_at': 2000, 'verdict': True, 'live': False},
+        ])
+        action, why, cmd = self.step(b_verdict_in, now=2100)
+        self.assertEqual((action, cmd), ('record-round', ''))
+        self.assertIn('add-round', why)
+        self.assertNotIn('pre-check', why.lower())
+        # 3. Even when worker_time >= spec_phase_timeout, an in-progress round is resumed, not parked/restarted
+        timed_stamps = [['sent', 1000], ['spec_ready', 1000 + 60 * 60]]
+        self.assertEqual(self.step(dict(b_chain_done, stamps=timed_stamps,
+                                        tasks=[{'kind': 'chain', 'id': 'bg1', 'added': 5000, 'done_at': 5100,
+                                                'verdict': False, 'live': False}]), now=5200)[0], 'dispatch-reviewer')
+        self.assertEqual(self.step(dict(b_verdict_in, stamps=timed_stamps,
+                                        tasks=[{'kind': 'reviewer', 'id': 'ag1', 'added': 5000, 'done_at': 5100,
+                                                'verdict': True, 'live': False}]), now=5200)[0], 'record-round')
+        # 4. Round 2 at same SHA after round 1 explore=none (with `at`): resumes chain-done and verdict-in
+        r1_none = {'r': 1, 'sha': SHA1, 'entry': 0, 'fallthrough': [], 'explore': 'none',
+                   'crit': 0, 'imp': 0, 'minor': 0, 'at': 3000}
+        b_r2_chain = dict(base, rounds=[r1_none], tasks=[
+            {'kind': 'chain', 'id': 'bg1', 'added': 1600, 'done_at': 1800, 'verdict': False, 'live': False},
+            {'kind': 'chain', 'id': 'bg2', 'added': 3100, 'done_at': 3200, 'verdict': False, 'live': False},
+        ])
+        self.assertEqual(self.step(b_r2_chain, now=3300)[0], 'dispatch-reviewer')
+        b_r2_verdict = dict(base, rounds=[r1_none], tasks=[
+            {'kind': 'reviewer', 'id': 'ag3', 'added': 3300, 'done_at': 3500, 'verdict': True, 'live': False},
+        ])
+        self.assertEqual(self.step(b_r2_verdict, now=3600)[0], 'record-round')
+        # 5. Old file with round 1 at SHA1 (no `at`), new spec_ready at SHA2 with chain done -> dispatch-reviewer
+        old_r1 = {'r': 1, 'sha': SHA1, 'entry': 1, 'fallthrough': [], 'explore': 'revise',
+                  'crit': 0, 'imp': 1, 'minor': 0}
+        b_old_r2 = self.rec(status='review', sha=SHA2, rounds=[old_r1],
+                            stamps=[['sent', 1000], ['spec_ready', 1500], ['sent', 1600], ['spec_ready', 2000]],
+                            tasks=[{'kind': 'chain', 'id': 'bg2', 'added': 2100, 'done_at': 2200,
+                                    'verdict': False, 'live': False}])
+        self.assertEqual(self.step(b_old_r2, now=2300)[0], 'dispatch-reviewer')
+        # 6. Only a round with NO chain/reviewer tasks since spec_ready says run pre-checks and start
+        b_no_round_tasks = self.rec(status='spec', sha=SHA2, rounds=[old_r1],
+                                    stamps=[['sent', 1000], ['spec_ready', 1500], ['sent', 1600], ['spec_ready', 2000]],
+                                    tasks=[
+                                        {'kind': 'worker', 'id': 'fw-' + self.B, 'added': 1000, 'verdict': False, 'live': True},
+                                        {'kind': 'chain', 'id': 'bg1', 'added': 1550, 'done_at': 1580, 'verdict': False, 'live': False},
+                                        {'kind': 'reviewer', 'id': 'ag1', 'added': 1585, 'done_at': 1595, 'verdict': True, 'live': False},
+                                        {'kind': 'timer', 'id': 'tm1', 'added': 2005, 'verdict': False, 'live': False},
+                                    ])
+        action, why, cmd = self.step(b_no_round_tasks, now=2100)
+        self.assertEqual(action, 'review')
+        self.assertIn('pre-check', why.lower())
+        self.assertIn(f'set {self.B} status=review', cmd)
 
     def test_live_chain_or_reviewer_waits_and_over_20m_redispatches_once(self):
         base = self.rec(status='review', sha=SHA1, stamps=[['sent', 1000], ['spec_ready', 1500]])
@@ -1472,21 +1710,56 @@ class NextStepTest(unittest.TestCase):
         self.assertEqual(self.step(old_bare, now=2300 + 1200)[0], 'stop')
 
     def test_pr_rounds_cap_stops_before_reviewer_and_verification_branches(self):
-        # Fix 6: pr_rounds >= 6 -> stop regardless of verified_sha or live reviewer, naming any live reviewer
-        b_ver = self.rec(status='pr', pr=42, pr_rounds=6, verified_sha=SHA2)
-        action, why, cmd = self.step(b_ver, now=5000)
-        self.assertEqual((action, cmd), ('stop', ''))
-        self.assertIn('6 rounds', why)
-        for vsha in (None, SHA2):
-            for verdict, age in ((False, 100), (False, 1300), (True, 100)):
-                extra = {'verified_sha': vsha} if vsha else {}
-                b_live = self.rec(status='pr', pr=42, pr_rounds=6,
-                                  tasks=[{'kind': 'reviewer', 'id': 'r9', 'added': 1000, 'verdict': verdict, 'live': True}],
-                                  **extra)
-                action, why, cmd = self.step(b_live, now=1000 + age)
-                self.assertEqual(action, 'stop', (vsha, verdict, age))
-                self.assertIn('r9', why, (vsha, verdict, age))
-                self.assertIn(f'task {self.B} done r9', cmd, (vsha, verdict, age))
+        # After 5th send (pr_rounds=5, not stopped): verify and audit still work
+        self.assertEqual(self.step(self.rec(status='pr', pr=42, pr_rounds=5), now=5000)[0], 'verify')
+        self.assertEqual(self.step(self.rec(status='pr', pr=42, pr_rounds=5, verified_sha=SHA2), now=5000)[0], 'audit')
+        # Round 6 stop recorded (pr_rounds=5, pr_stopped=True) OR legacy pr_rounds>=6 -> stop before reviewer/verify
+        for cap_fields in ({'pr_rounds': 5, 'pr_stopped': True}, {'pr_rounds': 6}):
+            b_ver = self.rec(status='pr', pr=42, verified_sha=SHA2, **cap_fields)
+            action, why, cmd = self.step(b_ver, now=5000)
+            self.assertEqual((action, cmd), ('stop', ''), cap_fields)
+            self.assertIn('W4.4', why)
+            for vsha in (None, SHA2):
+                for verdict, age in ((False, 100), (False, 1300), (True, 100)):
+                    extra = {'verified_sha': vsha} if vsha else {}
+                    b_live = self.rec(status='pr', pr=42,
+                                      tasks=[{'kind': 'reviewer', 'id': 'r9', 'added': 1000, 'verdict': verdict, 'live': True}],
+                                      **cap_fields, **extra)
+                    action, why, cmd = self.step(b_live, now=1000 + age)
+                    self.assertEqual(action, 'stop', (cap_fields, vsha, verdict, age))
+                    self.assertIn('r9', why, (cap_fields, vsha, verdict, age))
+                    self.assertIn(f'task {self.B} done r9', cmd, (cap_fields, vsha, verdict, age))
+
+    def test_pr_findings_waits_for_new_report_or_head_with_timeout(self):
+        b = self.rec(status='pr', pr=42, pr_rounds=1, findings_sha=SHA1, findings_at=5000)
+        # Under parallel_worker_timeout (90m) -> wait
+        action, why, cmd = self.step(b, now=5000 + 30 * 60)
+        self.assertEqual((action, cmd), ('wait', ''))
+        self.assertIn(SHA1[:9], why)
+        self.assertIn('1h00m', why)
+        # Even if verified_sha was somehow set to findings_sha (or abbreviation), it is ignored -> still wait
+        b_same = dict(b, verified_sha=SHA1[:12])
+        self.assertEqual(self.step(b_same, now=5000 + 30 * 60)[0], 'wait')
+        # At/past parallel_worker_timeout -> check on the worker
+        action, why, cmd = self.step(b, now=5000 + 90 * 60)
+        self.assertEqual(action, 'check-worker')
+        self.assertIn('worker', why.lower())
+        self.assertIn(f'reconcile {self.B}', cmd)
+        # New report recorded after findings_at -> verify
+        b_rep = dict(b, pr_report_at=5100)
+        self.assertEqual(self.step(b_rep, now=5200)[0], 'verify')
+        # Different head recorded -> verify
+        b_head = dict(b, pr_head=SHA2)
+        self.assertEqual(self.step(b_head, now=5200)[0], 'verify')
+        # Same head recorded as pr_head -> still wait
+        b_same_head = dict(b, pr_head=SHA1)
+        self.assertEqual(self.step(b_same_head, now=5200)[0], 'wait')
+        # Different verified_sha recorded -> audit
+        b_ver = dict(b, verified_sha=SHA2)
+        self.assertEqual(self.step(b_ver, now=5200)[0], 'audit')
+        # Old batch file with pr_rounds=1 and no findings_at still loads and goes to verify
+        b_old = self.rec(status='pr', pr=42, pr_rounds=1)
+        self.assertEqual(self.step(b_old, now=5200)[0], 'verify')
 
     def test_terminal_and_unclear_states(self):
         for st, extra, cell in (
@@ -1503,6 +1776,11 @@ class NextStepTest(unittest.TestCase):
             # with a `booked` stamp: done
             action, why, cmd = self.step(self.rec(status=st, stamps=[['booked', 5000]], **extra))
             self.assertEqual((action, why, cmd), ('done', cell, ''), st)
+        # Closed PR reason explicitly says closed without merging and keep rows ready
+        _, closed_why, _ = self.step(self.rec(status='closed', pr=11))
+        self.assertIn('closed without merging', closed_why)
+        self.assertIn('keep rows ready', closed_why)
+        self.assertIn('append', closed_why)
         for bad in (
             self.rec(status='mystery'),
             self.rec(status='spec', stamps=[['sent', 1000], ['spec_ready', 1200]]),    # spec_ready without sha
@@ -1513,6 +1791,70 @@ class NextStepTest(unittest.TestCase):
             action, why, cmd = self.step(bad)
             self.assertEqual((action, cmd), ('unclear', ''), bad)
             self.assertTrue(why)
+
+    def test_merged_post_merge_check_before_bookkeep_and_skip_when_unconfigured(self):
+        b_m = self.rec(status='merged', pr=10)
+        # Without post_merge_check configured: skip straight to bookkeep
+        self.assertEqual(self.step(b_m)[0], 'bookkeep')
+        # With post_merge_check configured: must run post_merge_check and stamp checked before bookkeep
+        action, why, cmd = self.step(b_m, post_merge_check='echo whole-tree')
+        self.assertEqual(action, 'post-merge-check')
+        self.assertIn('post_merge_check', why)
+        self.assertIn('echo whole-tree', why)
+        self.assertIn(f'batches.py stamp {self.B} checked', cmd)
+        # With session pinned, carries --session
+        _, _, pinned = batches.next_step(b_m, dict(self.LIMITS, post_merge_check='echo whole-tree'), 10_000, session='S1')
+        self.assertTrue(pinned.endswith(' --session S1'), pinned)
+        # Once checked is stamped -> bookkeep
+        b_checked = dict(b_m, stamps=[['checked', 4000]])
+        self.assertEqual(self.step(b_checked, post_merge_check='echo whole-tree')[0], 'bookkeep')
+        # Old already-booked merged batch without checked -> done
+        b_booked = dict(b_m, stamps=[['booked', 5000]])
+        self.assertEqual(self.step(b_booked, post_merge_check='echo whole-tree')[0], 'done')
+        # Closed and parked batches never require post_merge_check
+        self.assertEqual(self.step(self.rec(status='closed', pr=11), post_merge_check='echo whole-tree')[0], 'bookkeep')
+        self.assertEqual(self.step(self.rec(status='parked', reason='no-pass'), post_merge_check='echo whole-tree')[0], 'bookkeep')
+
+    def test_recorded_states_not_ignored_in_pr_and_terminal(self):
+        # 1. PR verified with 1 failed W4.2b reviewer marked done -> redispatch once (not audit from scratch)
+        b_one_fail = self.rec(status='pr', pr=42, verified_sha=SHA2, verified_at=3000,
+                              tasks=[{'kind': 'reviewer', 'id': 'r1', 'added': 3100, 'verdict': False, 'live': False}])
+        action, why, cmd = self.step(b_one_fail, now=3500)
+        self.assertEqual((action, cmd), ('redispatch', ''))
+        self.assertIn('r1', why)
+        self.assertIn('W4.2b', why)
+        # 2. PR verified with W4.2b verdict already recorded -> finish-pr (does not ask to re-run W4.2b)
+        b_verdict = self.rec(status='pr', pr=42, verified_sha=SHA2, verified_at=3000,
+                             tasks=[{'kind': 'reviewer', 'id': 'r1', 'added': 3100, 'verdict': True, 'live': False}])
+        for auto, expect in ((True, 'W4.6'), (False, 'W4.5')):
+            action, why, cmd = self.step(b_verdict, now=3500, auto=auto)
+            self.assertEqual((action, cmd), ('finish-pr', ''), auto)
+            self.assertIn('verdict in', why)
+            self.assertIn(expect, why)
+            self.assertIn('spec round first', why)
+        # 3. PR waiting after findings with all recorded workers dead -> check-worker immediately
+        b_dead_w = self.rec(status='pr', pr=42, pr_rounds=1, findings_sha=SHA1, findings_at=5000,
+                            tasks=[{'kind': 'worker', 'id': 'fw-' + self.B, 'added': 1000, 'verdict': False, 'live': False}])
+        action, why, cmd = self.step(b_dead_w, now=5060)
+        self.assertEqual(action, 'check-worker')
+        self.assertIn('no live worker', why)
+        self.assertIn(f'reconcile {self.B}', cmd)
+        # 4. Unbooked terminal batch with live worker or live reviewer -> stop-task before post-merge-check/bookkeep
+        b_m_live_w = self.rec(status='merged', pr=10,
+                              tasks=[{'kind': 'worker', 'id': 'fw-' + self.B, 'added': 1000, 'verdict': False, 'live': True}])
+        action, why, cmd = self.step(b_m_live_w, now=5000, post_merge_check='echo whole-tree')
+        self.assertEqual(action, 'stop-task')
+        self.assertIn('fw-' + self.B, why)
+        self.assertIn(f'hooks.py stopping {self.B}', cmd)
+        b_p_live_r = self.rec(status='parked', reason='no-pass',
+                              tasks=[{'kind': 'reviewer', 'id': 'r1', 'added': 1000, 'verdict': False, 'live': True}])
+        action, why, cmd = self.step(b_p_live_r, now=5000)
+        self.assertEqual(action, 'stop-task')
+        self.assertIn('r1', why)
+        self.assertIn(f'task {self.B} done r1', cmd)
+        # Already booked terminal batch stays done even if a stale task wasn't cleaned up
+        b_m_booked = dict(b_m_live_w, stamps=[['booked', 6000]])
+        self.assertEqual(self.step(b_m_booked, now=7000)[0], 'done')
 
     def test_next_step_with_session_appends_flag_to_batches_commands_only(self):
         cases = (
@@ -1639,6 +1981,10 @@ class NextCliTest(Base):
             skill = f.read()
         self.assertNotRegex(skill, r'\$[0-9]')
         self.assertIn('replaces=<old id>', skill)
+        self.assertNotIn('it needs no new state', skill)
+        self.assertIn('at 5 records the stop', skill)
+        self.assertIn('bump <batch> pr_rounds sha=<head>', skill)
+        self.assertNotIn('`bump <batch> pr_rounds`', skill)
         w5_start = skill.index('- **W5 End of wave.**')
         w6_start = skill.index('- **W6 Next wave or stop.**')
         w5 = skill[w5_start:w6_start]
@@ -1652,6 +1998,23 @@ class NextCliTest(Base):
         self.assertIn('W6', w5)
         self.assertIn('`merged`, `closed` or `parked`', w5)
         self.assertIn('run report', w5)
+        # W5 documents Closed batches: rows stay ready, replace done with append
+        self.assertIn('Closed batches', w5)
+        self.assertIn('stay `ready`', w5)
+        self.assertIn('`append`', w5)
+        # Verify bk.py already supports a closed-PR report (append, no done) leaving the row ready
+        backlog_path = os.path.join(self.work, '.claude/improvement-backlog.md')
+        write(backlog_path, '| id | title | risk | status | acceptance | source |\n|---|---|---|---|---|---|\n'
+                            '| IB-1 | sample row | low | ready | pass tests | seed |\n')
+        rep_path = os.path.join(self.tmp, 'closed-report.json')
+        write(rep_path, json.dumps({'pr': 11, 'append': [{'id': 'IB-1', 'note': 'PR #11 closed without merging — superseded'}]}))
+        p_bk = subprocess.run([sys.executable, os.path.join(SCRIPTS, 'bk.py'), self.work, '--no-fetch', rep_path],
+                              capture_output=True, text=True, cwd=self.work, env=self.env)
+        self.assertEqual(p_bk.returncode, 0, p_bk.stdout + p_bk.stderr)
+        with open(backlog_path, encoding='utf-8') as f:
+            bl = f.read()
+        self.assertIn('| IB-1 | sample row | low | ready | pass tests PR #11 closed without merging — superseded | seed |', bl)
+        self.assertNotIn('done (#11)', bl)
 
     def _permission_allowed(self, command, sid='S1'):
         payload = {'hook_event_name': 'PermissionRequest', 'session_id': sid, 'cwd': self.work,
@@ -1691,30 +2054,46 @@ class NextCliTest(Base):
         self.assertIn('booked', [k for k, _ in self.show(self.b1)['stamps']])
         self.assertNotIn('booked', [k for k, _ in state.read_json(self.file(self.b1, sid='S2'))['stamps']])
 
-        # 2. Resolved via FOREMAN_SESSION=S1 while S2 is default: carries --session S1
+        # 2. Resolved via FOREMAN_SESSION=S1 (even while S2 is default): FOREMAN_SESSION pins it, so leave --session out
         p_env = self.run_cli('next', self.b2, env=dict(self.env, FOREMAN_SESSION='S1'))
         self.assertEqual(p_env.returncode, 0, p_env.stderr)
-        self.assertTrue(p_env.stdout.strip().endswith(' --session S1'), p_env.stdout)
+        self.assertNotIn('--session', p_env.stdout)
 
-        # 3. Resolved via alias S1_alias -> S1 while S2 is default: carries canonical --session S1
+        # 2b. FOREMAN_SESSION set to a DIFFERENT session (S2) with --session S1: carries --session S1
+        p_other = self.run_cli('next', self.b2, '--session', 'S1', env=dict(self.env, FOREMAN_SESSION='S2'))
+        self.assertEqual(p_other.returncode, 0, p_other.stderr)
+        self.assertTrue(p_other.stdout.strip().endswith(' --session S1'), p_other.stdout)
+
+        # 3. Resolved via alias S1_alias -> S1 with FOREMAN_SESSION unset: carries canonical --session S1
         state.write_json(os.path.join(self.dirs[0], 'runs', 'S1_alias.json'),
                          {'alias': 'S1', 'touched': time.time() + 20})
         p_alias = self.run_cli('next', self.b2, '--session', 'S1_alias')
         self.assertEqual(p_alias.returncode, 0, p_alias.stderr)
         self.assertTrue(p_alias.stdout.strip().endswith(' --session S1'), p_alias.stdout)
+        # With FOREMAN_SESSION=S1_alias (resolves to S1), leave --session out
+        p_env_alias = self.run_cli('next', self.b2, env=dict(self.env, FOREMAN_SESSION='S1_alias'))
+        self.assertEqual(p_env_alias.returncode, 0, p_env_alias.stderr)
+        self.assertNotIn('--session', p_env_alias.stdout)
 
-        # 4. Explicit --session S2 even when S2 is default: carries --session S2
+        # 4. Explicit --session S2 with FOREMAN_SESSION unset (even when S2 is default): carries --session S2
         p_exp = self.run_cli('next', self.b1, '--session', 'S2')
         self.assertEqual(p_exp.returncode, 0, p_exp.stderr)
         self.assertTrue(p_exp.stdout.strip().endswith(' --session S2'), p_exp.stdout)
 
-        # 5. Bare command with default session S2: output stays without --session
+        # 5. Bare command with FOREMAN_SESSION unset (even for default session S2): carries --session S2
         p_def = self.run_cli('next', self.b1)
         self.assertEqual(p_def.returncode, 0, p_def.stderr)
-        self.assertNotIn('--session', p_def.stdout)
+        def_cmd = p_def.stdout.strip().split('  | ', 1)[1]
+        self.assertTrue(def_cmd.endswith(' --session S2'), def_cmd)
+        self.assertTrue(self._permission_allowed(def_cmd, sid='S2'), def_cmd)
 
-        # 6. Single live run with FOREMAN_SESSION matching the default: output stays without --session
+        # 6. Single live run: bare command without FOREMAN_SESSION still carries --session S1; with FOREMAN_SESSION=S1 omits it
         os.remove(os.path.join(self.dirs[0], 'runs', 'S2.json'))
+        p_single_unset = self.run_cli('next', self.b2)
+        self.assertEqual(p_single_unset.returncode, 0, p_single_unset.stderr)
+        s1_cmd = p_single_unset.stdout.strip().split('  | ', 1)[1]
+        self.assertTrue(s1_cmd.endswith(' --session S1'), s1_cmd)
+        self.assertTrue(self._permission_allowed(s1_cmd, sid='S1'), s1_cmd)
         p_match = self.run_cli('next', self.b2, env=dict(self.env, FOREMAN_SESSION='S1'))
         self.assertEqual(p_match.returncode, 0, p_match.stderr)
         self.assertNotIn('--session', p_match.stdout)
@@ -1767,6 +2146,40 @@ class NextCliTest(Base):
             os.remove(os.path.join(self.dirs[0], 'runs', run + '.json'))
         line = self.run_cli('next', self.b1).stdout
         self.assertIn(f'  | python3 {SCRIPTS}/hooks.py release {self.b1} {SHA1}', line)
+
+    def test_merged_post_merge_check_cli_reconcile_and_skill_wording(self):
+        # Configure post_merge_check in this repo
+        write(os.path.join(self.work, '.claude/foreman.config.md'),
+              self.config.replace('gate: echo gated\n', 'gate: echo gated\npost_merge_check: echo whole-tree\n'))
+        # Reconcile a MERGED PR -> status=merged, NEVER sets `checked`
+        bin_dir = os.path.join(self.tmp, 'bin')
+        os.makedirs(bin_dir, exist_ok=True)
+        gh_path = os.path.join(bin_dir, 'gh')
+        write(gh_path, f'#!/bin/sh\necho \'{{"number":88,"state":"MERGED","headRefName":"feat-m","headRefOid":"{SHA1}"}}\'\n')
+        os.chmod(gh_path, 0o755)
+        self.put(self.b1, status='pr', pr=88, branch='feat-m')
+        env = dict(self.env, PATH=bin_dir + os.pathsep + self.env['PATH'])
+        p = self.run_cli('reconcile', self.b1, '--session', 'S1', env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        b1 = self.show(self.b1)
+        self.assertEqual(b1['status'], 'merged')
+        self.assertNotIn('checked', [k for k, _ in b1['stamps']])
+        # next says post-merge-check with stamp checked command allowed by script_allow
+        out = self.ok('next', self.b1)
+        self.assertIn('  post-merge-check: ', out)
+        cmd = out.strip().split('  | ', 1)[1]
+        self.assertTrue(cmd.endswith(' --session S1'), cmd)
+        self.assertIn(f'stamp {self.b1} checked', cmd)
+        self.assertTrue(self._permission_allowed(cmd, sid='S1'), cmd)
+        # Stamping checked moves next to bookkeep
+        self.ok('stamp', self.b1, 'checked')
+        self.assertIn('  bookkeep: ', self.ok('next', self.b1))
+        # SKILL.md W4.7 documents the checked stamp (no $0-$9 tokens)
+        with open(os.path.join(HERE, '..', 'skills', 'foreman', 'SKILL.md'), encoding='utf-8') as f:
+            skill = f.read()
+        self.assertNotRegex(skill, r'\$[0-9]')
+        w47 = skill[skill.index('7. **After every merge**'):skill.index('- **W5 End of wave.**')]
+        self.assertIn('stamp <batch> checked', w47)
 
 
 if __name__ == '__main__':

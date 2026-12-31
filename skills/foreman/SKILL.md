@@ -393,7 +393,7 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
      else a review on that SHA that is not a quota, rate-limit or trial notice); read the inline threads,
      review bodies and top-level comments posted since the report; `mergeStateStatus` is clean (re-read
      `UNKNOWN` a few times, then move on and come back). Step 7's ceiling applies. Record it:
-     `set <batch> status=pr pr=<n>` at the batch's first report, and `set <batch> verified_sha=<sha>` once the
+     `set <batch> status=pr pr=<n>` at each of the batch's reports, and `set <batch> verified_sha=<sha>` once the
      SHA is verified.
   2. **Audit the diff** (`git diff --name-status` of the fetched head against its merge base): non-empty,
      only owned files plus what the report lists (tests, `parallel_shared_files`), no unexplained deletion.
@@ -445,7 +445,7 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
      it on main (the control must differ) and then on the merge. The merge is blocked until the check passes. If a path cannot be driven (a control stays disabled, an action could reach a
      real external platform), leave the PR open, say what was and was not verified, and ask the human.
   4. **Findings** (a real Critical/Important finding, a red or missing check, a failed audit or browser
-     check) go back to the worker (`SendMessage`, and `bump <batch> pr_rounds` for each send; if it cannot be
+     check) go back to the worker (`SendMessage`, and `bump <batch> pr_rounds sha=<head>` for each send; if it cannot be
      resumed, run `python3 $FOREMAN/hooks.py stopping <batch>` before any TaskStop of it by its recorded id,
      then `python3 $FOREMAN/batches.py task <batch> done <old id>`, remove its worktree, and launch a new worker on the branch, named `fw-<batch>-2` (then `-3`, …) and recorded
      with `task <batch> add worker <name>`, whose prompt again starts `foreman-worker: <batch>`), then W4.1 again.
@@ -453,7 +453,7 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
      begins `foreman-worker: <batch>`, without ` spec-phase` because the spec is already released, names the
      spec path and the release message's Minor findings, and carries W3's copies of the Worker contract and
      Worker spec phase, and its first step is `git switch <local branch>` (the branch the spec phase made).
-     - **Cap the fix loop.** Rounds 1-3 go back to the same worker. Rounds 4-5 go to a fresh worker (`fw-<batch>-2`, then `-3`) with the consolidated scope in one prompt: the original brief, every later finding, the previous worker's report and the branch, because a long resumed thread starts to drop directives. Round 6 stops: leave the PR open, say in the run report which findings are still unresolved, and carry on with the rest of the wave. `batches.py` already counts the rounds (`bump <batch> pr_rounds`); it needs no new state.
+     - **Cap the fix loop.** Rounds 1-3 go back to the same worker. Rounds 4-5 go to a fresh worker (`fw-<batch>-2`, then `-3`) with the consolidated scope in one prompt: the original brief, every later finding, the previous worker's report and the branch, because a long resumed thread starts to drop directives. Round 6 stops without a send: `bump <batch> pr_rounds sha=<head>` at 5 records the stop and says to leave the PR open; say in the run report which findings are still unresolved, and carry on with the rest of the wave.
   5. **Approve.** Manual mode: present the ready PRs with their evidence, head SHAs and, for spec-phase batches, their deviations with W4.2b's rulings, and stop; the human
      approves a PR at a SHA. This stop is a pause, not the run's end: don't run `run-end` here.
   6. **Merge.** Spec-phase batches merge only at a SHA with a clean W4.2b verdict. Reply to and resolve every thread (step 8's triage), post the merge summary, check the PR's
@@ -466,7 +466,8 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
      a reviewer does; a TaskStop error for a task that already ended is ignored, and the task is still marked done). Then remove the worktree and the remote branch.
   7. **After every merge** run `python3 $FOREMAN/batches.py reconcile <batch>` (records `merged`), run
      `post_merge_check` (under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`, like every gate) on the updated main and confirm it ran tasks (a
-     change-scoped command such as `--affected` runs nothing on the default branch). Red: stop merging and
+     change-scoped command such as `--affected` runs nothing on the default branch). When it passes, record
+     `python3 $FOREMAN/batches.py stamp <batch> checked` (only when `post_merge_check` is configured). Red: stop merging and
      report; a fix or revert goes through a PR. Then run `python3 $FOREMAN/batches.py next` for the remaining
      batches.
 - **W5 End of wave.** Run `python3 $FOREMAN/batches.py next`: W5 may start when every batch of this wave is `bookkeep`, `done`, a `stop` leaving a PR open for the human (W4.2b, W4.4), a PR left open after an undrivable W4.3 surface check, or a W6-stuck `released` batch. Pull main; run `{{gate}}` and `post_merge_check`, each under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`; red: stop. Then ONE bookkeeping PR,
@@ -495,6 +496,10 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
     bookkeeping PR also commits each copied spec from `foreman/parked/<batch>/` into `{{design_spec_dir}}`, with
     a `Status: parked — <reason>` line under its title. Then delete the batch's local branch and
     `foreman/parked/<batch>/`.
+  - **Closed batches** (PR closed without merging). Its rows must stay `ready`, never `done (#N)`. Before
+    feeding a closed batch's report to `bookkeeping_tool`, drop its `done` entries and replace them with
+    `append` notes (`{"pr": <n>, "append": [{"id": <row>, "note": "PR #<n> closed without merging — <why>"}]}`),
+    which leave each row `ready` (keeping any still-relevant `new_rows` or `rule_notes`).
 - **W6 Next wave or stop.** The next wave may start once main is green after W5, while the bookkeeping PR is
   still in review, if: its pool excludes every row that PR files or closes, each worker's briefing carries that
   PR's rule notes inline (the rules text is not on main yet), and the next bookkeeping PR is opened only after
