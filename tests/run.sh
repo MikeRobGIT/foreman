@@ -535,6 +535,23 @@ if [ -x /usr/bin/sandbox-exec ]; then
   check "agy: the sandbox refuses a write in the repo" bash -c "grep -q 'write refused' '$T/out/agy.log' && test ! -e PWNED"
   check "agy: the sandbox refuses to read an env file" grep -q 'env refused' "$T/out/agy.log"
 fi
+if [ -x /usr/bin/sandbox-exec ]; then
+  mkdir -p "$T/h/.gemini" "$T/h/.ssh" "$T/dotfiles/aws" "$T/rt"; ln -s "$T/dotfiles/aws" "$T/h/.aws"
+  echo k >"$T/dotfiles/aws/credentials"; echo k >"$T/dotfiles/key"; ln -s "$T/dotfiles/key" "$T/h/.ssh/id"
+  cat >"$F/agy" <<EOF
+#!/bin/bash
+r=refused; for f in "$T/h/.aws/credentials" "$T/dotfiles/aws/credentials" "$T/dotfiles/key"; do cat "\$f" >/dev/null 2>&1 && r=read; done
+printf '{"status":"SUCCESS","response":"review by agy: store %s"}' "\$r"
+[ -z "\${AGY_HANG:-}" ] || { touch "\$TMPDIR/left"; sleep 60; }
+EOF
+  HOME=$T/h PATH=$F:$PATH sv "$fork" "$T/out/agy3.log"
+  check "agy: the sandbox refuses a credential store behind a symlink" grep -q 'store refused' "$T/out/agy3.log"
+  HOME=$T/h AGY_HANG=1 TMPDIR=$T/rt PATH=$F:$PATH sv "$fork" "$T/out/agy4.log" & rvpid=$!
+  for _ in $(seq 40); do ls "$T"/rt/foreman-review.*/*.tmp/left >/dev/null 2>&1 && break; sleep .25; done
+  check "agy: its temp dir exists while it runs" bash -c "ls '$T'/rt/foreman-review.*/*.tmp/left"
+  kill -TERM "$(cat "$T/out/agy4.log.pid")"; wait "$rvpid"
+  check "TERM: the sandboxed reviewer's temp dir is gone" bash -c "! ls -d '$T'/rt/foreman-review.*/*.tmp"
+fi
 FOREMAN_SANDBOX_EXEC=/nonexistent PATH=$F:$PATH sv "$fork" "$T/out/agy2.log"
 check "agy: falls through without sandbox-exec" grep -q 'agy.*exit 10' "$T/out/agy2.log.attempts"
 rm -f .env.probe PWNED

@@ -67,7 +67,7 @@ finish() {
 # Without sandbox-exec (not macOS) the tool runs with its own rules only; an adapter that has none must fall through.
 SANDBOX=${FOREMAN_SANDBOX_EXEC:-/usr/bin/sandbox-exec}
 read_only_exec() {
-  local home tmp p d i=0 args=()
+  local home tmp p d f i=0 args=()
   if [ ! -x "$SANDBOX" ]; then while [ "$1" != -- ]; do shift; done; shift; exec "$@"; fi
   home=$(cd "$HOME" && pwd -P); mkdir -p "$log.tmp"; tmp=$(cd "$log.tmp" && pwd -P)
   p='(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "/dev") (subpath (param "TMP"))'
@@ -75,6 +75,10 @@ read_only_exec() {
   p="$p)(deny file-read* (regex #\"/\\.env[^/]*\$\")"
   for d in .ssh .aws .gnupg .netrc .kube .docker .npmrc .config/gh .config/gcloud; do
     i=$((i + 1)); args+=(-D "S$i=$home/$d"); p="$p (subpath (param \"S$i\"))"
+    for f in "$home/$d" "$home/$d"/*; do   # the sandbox judges the resolved path, so a dotfiles symlink needs its target denied
+      [ -L "$f" ] && f=$(perl -MCwd=realpath -e 'print realpath(shift) // ""' "$f") && [ -e "$f" ] || continue
+      i=$((i + 1)); args+=(-D "S$i=$f"); p="$p (subpath (param \"S$i\"))"
+    done
   done
   TMPDIR=$tmp exec "$SANDBOX" -D "TMP=$tmp" "${args[@]}" -p "$p)" "$@"
 }
