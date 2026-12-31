@@ -75,10 +75,11 @@ read_only_exec() {
   p="$p)(deny file-read* (regex #\"/\\.env[^/]*\$\")"
   for d in .ssh .aws .gnupg .netrc .kube .docker .npmrc .config/gh .config/gcloud; do
     i=$((i + 1)); args+=(-D "S$i=$home/$d"); p="$p (subpath (param \"S$i\"))"
-    for f in "$home/$d" "$home/$d"/*; do   # the sandbox judges the resolved path, so a dotfiles symlink needs its target denied
+    # the sandbox judges the resolved path, so a dotfiles symlink, at any depth, needs its target denied
+    while IFS= read -r -d '' f; do
       [ -L "$f" ] && f=$(perl -MCwd=realpath -e 'print realpath(shift) // ""' "$f") && [ -e "$f" ] || continue
       i=$((i + 1)); args+=(-D "S$i=$f"); p="$p (subpath (param \"S$i\"))"
-    done
+    done < <(printf '%s\0' "$home/$d"; find -H "$home/$d" -type l -print0 2>/dev/null)
   done
   TMPDIR=$tmp exec "$SANDBOX" -D "TMP=$tmp" "${args[@]}" -p "$p)" "$@"
 }

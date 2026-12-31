@@ -538,9 +538,11 @@ fi
 if [ -x /usr/bin/sandbox-exec ]; then
   mkdir -p "$T/h/.gemini" "$T/h/.ssh" "$T/dotfiles/aws" "$T/rt"; ln -s "$T/dotfiles/aws" "$T/h/.aws"
   echo k >"$T/dotfiles/aws/credentials"; echo k >"$T/dotfiles/key"; ln -s "$T/dotfiles/key" "$T/h/.ssh/id"
+  mkdir -p "$T/h/.ssh/keys"; for n in deep hidden; do echo k >"$T/dotfiles/$n"; done
+  ln -s "$T/dotfiles/deep" "$T/h/.ssh/keys/id"; ln -s "$T/dotfiles/hidden" "$T/h/.ssh/.key"
   cat >"$F/agy" <<EOF
 #!/bin/bash
-r=refused; for f in "$T/h/.aws/credentials" "$T/dotfiles/aws/credentials" "$T/dotfiles/key"; do cat "\$f" >/dev/null 2>&1 && r=read; done
+r=refused; for f in "$T/h/.aws/credentials" "$T/dotfiles/aws/credentials" "$T/dotfiles/key" "$T/dotfiles/deep" "$T/dotfiles/hidden"; do cat "\$f" >/dev/null 2>&1 && r=read; done
 printf '{"status":"SUCCESS","response":"review by agy: store %s"}' "\$r"
 [ -z "\${AGY_HANG:-}" ] || { touch "\$TMPDIR/left"; sleep 60; }
 EOF
