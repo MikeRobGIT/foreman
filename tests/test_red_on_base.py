@@ -91,11 +91,19 @@ def main():
             if status is None:
                 skip_cond = t.get('skip_if_not_contains')
                 cond = t.get('pass_if_contains')
+                absent = t.get('pass_if_not_exists')
                 if skip_cond:
                     target, needle = skip_cond
                     full = os.path.join(cwd, target)
                     content = open(full, encoding='utf-8').read() if os.path.exists(full) else ''
                     status = 'passed' if needle in content else 'skipped'
+                elif absent:
+                    full = os.path.join(cwd, absent)
+                    if not os.path.lexists(full):
+                        status = 'passed'
+                    else:
+                        status = 'failed'
+                        fail_msg = t.get('fail_msg', f'AssertionError: {absent} still exists\n    at test:1')
                 elif cond:
                     target, needle = cond
                     full = os.path.join(cwd, target)
@@ -214,10 +222,24 @@ if __name__ == '__main__':
 '''
 
 
+GIT_ENV_VARS = (
+    'GIT_DIR',
+    'GIT_WORK_TREE',
+    'GIT_INDEX_FILE',
+    'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_COMMON_DIR',
+    'GIT_NAMESPACE',
+)
+
+
 def git(cwd, *args):
+    env = dict(os.environ)
+    for k in GIT_ENV_VARS:
+        env.pop(k, None)
     return subprocess.run(
         ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', *args],
-        cwd=cwd, check=True, capture_output=True, text=True,
+        cwd=cwd, env=env, check=True, capture_output=True, text=True,
     ).stdout
 
 
@@ -230,6 +252,32 @@ def write(path, content):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
         f.write(content)
+
+
+def pid_is_dead(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    try:
+        p = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
+    except OSError:
+        return False
+    if p.returncode != 0:
+        return True
+    st = p.stdout.strip()
+    return not st or st.startswith('Z')
+
+
+def wait_pid_dead(pid, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pid_is_dead(pid):
+            return True
+        time.sleep(0.05)
+    return pid_is_dead(pid)
 
 
 class RedOnBaseTest(unittest.TestCase):
@@ -703,10 +751,8 @@ class RedOnBaseTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 143)
             self.assertEqual(worktrees_of(self.repo), before_wts)
             self.assertTrue(os.path.isdir(sibling))
-            # Child process in the runner's process group must be gone.
-            time.sleep(0.2)
-            with self.assertRaises(ProcessLookupError):
-                os.kill(child_pid, 0)
+            # Child process in the runner's process group must be gone (or zombie if PID 1 doesn't reap).
+            self.assertTrue(wait_pid_dead(child_pid, timeout=5.0), f'child pid {child_pid} still alive')
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1379,6 +1425,532 @@ class RedOnBaseTest(unittest.TestCase):
         self.assertEqual([t['name'] for t in data['tests']], ['proving error test'])
         self.assertEqual(data['unloadable'], ['src/app.test.ts'])
         self.assertEqual(data['unmatched'], [])
+
+    def test_deleted_and_renamed_support_files_removed_on_base_without_following_symlinks(self):
+        outside_leaf = os.path.join(self.tmp, 'del-outside-leaf.json')
+        write(outside_leaf, 'LEAF_KEEP\n')
+        outside_dir = os.path.join(self.tmp, 'del-outside-dir')
+        outside_nested = os.path.join(outside_dir, 'nested.json')
+        write(outside_nested, 'DIR_KEEP\n')
+
+        write(os.path.join(self.repo, 'fixtures', 'gone.json'), 'OLD\n')
+        write(os.path.join(self.repo, 'fixtures', 'old_name.json'), 'OLD\n')
+        write(os.path.join(self.repo, 'custom', 'drop.snap'), 'OLD\n')
+        write(os.path.join(self.repo, 'custom', 'old.snap'), 'OLD\n')
+        os.symlink(outside_leaf, os.path.join(self.repo, 'fixtures', 'link-gone.json'))
+        write(os.path.join(self.repo, 'fixtures', 'sublink', 'nested.json'), 'OLD\n')
+        write(os.path.join(self.repo, 'src', 'deleted.test.ts'), json.dumps({'tests': {'old': {'status': 'passed'}}}))
+
+        # worktree_setup replaces fixtures/sublink in the scratch worktree with a symlink to outside_dir
+        # so removal must not follow the ancestor symlink and touch outside_nested.
+        setup_script = os.path.join(self.tmp, 'setup_sublink.py')
+        write(setup_script, (
+            '#!/usr/bin/env python3\n'
+            'import os, shutil, sys\n'
+            'wt = sys.argv[1]\n'
+            'p = os.path.join(wt, "fixtures", "sublink")\n'
+            'shutil.rmtree(p)\n'
+            f'os.symlink({outside_dir!r}, p)\n'
+        ))
+        os.chmod(setup_script, 0o755)
+        self.configure(
+            overlay='**/*.snap',
+            extra_yaml=f'worktree_setup: {sys.executable} {setup_script} "{{worktree}}"\n',
+        )
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'base with support files and test to delete')
+
+        # Branch deleting a test file and support files only -> still no-test (exit 1).
+        git(self.repo, 'switch', '-q', '-c', 'fix-delete-support')
+        git(self.repo, 'rm', '-q', 'src/deleted.test.ts')
+        git(self.repo, 'rm', '-q', 'fixtures/gone.json')
+        git(self.repo, 'rm', '-q', 'fixtures/link-gone.json')
+        git(self.repo, 'rm', '-q', 'fixtures/sublink/nested.json')
+        git(self.repo, 'rm', '-q', 'custom/drop.snap')
+        git(self.repo, 'mv', 'fixtures/old_name.json', 'fixtures/new_name.json')
+        write(os.path.join(self.repo, 'fixtures', 'new_name.json'), 'NEW\n')
+        git(self.repo, 'mv', 'custom/old.snap', 'custom/new.snap')
+        write(os.path.join(self.repo, 'custom', 'new.snap'), 'NEW\n')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'delete test and delete/rename support files')
+
+        p, data = self.run_rob('main')
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(data['verdict'], 'no-test')
+
+        # Add a test asserting the deleted/old support files are absent (no bug fix in src/app.ts).
+        # Without removing deleted/renamed-old support files on base, this would falsely reproduce.
+        write(os.path.join(self.repo, 'src', 'app.test.ts'), json.dumps({
+            'tests': {
+                'gone fixture absent': {'pass_if_not_exists': 'fixtures/gone.json'},
+                'renamed old fixture absent': {'pass_if_not_exists': 'fixtures/old_name.json'},
+                'renamed new fixture present': {'pass_if_contains': ['fixtures/new_name.json', 'NEW']},
+                'dropped snap absent': {'pass_if_not_exists': 'custom/drop.snap'},
+                'renamed old snap absent': {'pass_if_not_exists': 'custom/old.snap'},
+                'renamed new snap present': {'pass_if_contains': ['custom/new.snap', 'NEW']},
+                'deleted symlink fixture absent': {'pass_if_not_exists': 'fixtures/link-gone.json'},
+            },
+        }))
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'test checking absence of deleted support files')
+
+        p, data = self.run_rob('main')
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(data['verdict'], 'passes-on-base')
+        # Neither symlink target nor file inside symlinked ancestor dir was touched.
+        with open(outside_leaf, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'LEAF_KEEP\n')
+        with open(outside_nested, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'DIR_KEEP\n')
+
+    def test_duplicate_test_key_passed_and_skipped_at_head_never_proves(self):
+        dup_runner = os.path.join(self.tmp, 'fake_dup_runner.py')
+        write(dup_runner, (
+            '#!/usr/bin/env python3\n'
+            'import json, os, sys, xml.etree.ElementTree as ET\n'
+            'fmt, out, files = sys.argv[1], sys.argv[2], sys.argv[3:]\n'
+            'fixed = "FIXED" in open("src/app.ts", encoding="utf-8").read()\n'
+            'mode = os.environ["DUP_MODE"]\n'
+            'f = files[0]\n'
+            'if mode == "pass-then-skip":\n'
+            '    recs = [("dup test", "passed", ""), ("dup test", "skipped", ""), ("other", "passed", "")] if fixed else [\n'
+            '        ("dup test", "passed", ""), ("dup test", "failed", "dup failed on base"), ("other", "passed", "")\n'
+            '    ]\n'
+            'elif mode == "skip-then-pass":\n'
+            '    recs = [("dup test", "skipped", ""), ("dup test", "passed", ""), ("other", "passed", "")] if fixed else [\n'
+            '        ("dup test", "failed", "dup failed on base"), ("dup test", "passed", ""), ("other", "passed", "")\n'
+            '    ]\n'
+            'elif mode == "both-pass-at-head":\n'
+            '    recs = [("dup test", "passed", ""), ("dup test", "passed", "")] if fixed else [\n'
+            '        ("dup test", "passed", ""), ("dup test", "failed", "real dup failure")\n'
+            '    ]\n'
+            'elif mode == "only-mixed-at-head":\n'
+            '    recs = [("dup test", "passed", ""), ("dup test", "skipped", "")] if fixed else [\n'
+            '        ("dup test", "failed", "dup failed on base")\n'
+            '    ]\n'
+            'if fmt == "jest-json":\n'
+            '    assertions = []\n'
+            '    any_fail = False\n'
+            '    for name, st, msg in recs:\n'
+            '        if st == "failed":\n'
+            '            any_fail = True\n'
+            '        assertions.append({\n'
+            '            "fullName": name,\n'
+            '            "title": name,\n'
+            '            "status": "pending" if st == "skipped" else st,\n'
+            '            "failureMessages": [msg] if msg else [],\n'
+            '        })\n'
+            '    with open(out, "w", encoding="utf-8") as fp:\n'
+            '        json.dump({"testResults": [{"name": f, "status": "failed" if any_fail else "passed", "assertionResults": assertions}]}, fp)\n'
+            'else:\n'
+            '    root = ET.Element("testsuites")\n'
+            '    ts = ET.SubElement(root, "testsuite", name=f, tests=str(len(recs)), errors="0",\n'
+            '                       failures=str(sum(1 for _, s, _ in recs if s == "failed")))\n'
+            '    for name, st, msg in recs:\n'
+            '        tc = ET.SubElement(ts, "testcase", classname=f, name=name)\n'
+            '        if st == "skipped":\n'
+            '            ET.SubElement(tc, "skipped")\n'
+            '        elif st == "failed":\n'
+            '            fl = ET.SubElement(tc, "failure", message=msg)\n'
+            '            fl.text = msg\n'
+            '    ET.ElementTree(root).write(out, encoding="utf-8", xml_declaration=True)\n'
+        ))
+        os.chmod(dup_runner, 0o755)
+
+        for fmt in ('jest-json', 'junit'):
+            sub = os.path.join(self.tmp, f'dup-{fmt}')
+            shutil.copytree(self.repo, sub)
+            self.configure(repo=sub, fmt=fmt, run_cmd=f'{sys.executable} {dup_runner} {fmt} {{out}} {{files}}')
+            git(sub, 'add', '-A')
+            git(sub, 'commit', '-q', '-m', 'cfg')
+            git(sub, 'switch', '-q', '-c', 'fix-dup')
+            write(os.path.join(sub, 'src', 'app.ts'), 'export const v = "FIXED";\n')
+            write(os.path.join(sub, 'src', 'app.test.ts'), '{"ok": true}\n')
+            git(sub, 'add', '-A')
+            git(sub, 'commit', '-q', '-m', 'fix: dup test')
+
+            for mode in ('pass-then-skip', 'skip-then-pass'):
+                with self.subTest(fmt=fmt, mode=mode):
+                    p, data = self.run_rob('main', cwd=sub, env_extra={'DUP_MODE': mode})
+                    self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                    self.assertEqual(data['verdict'], 'inconclusive')
+                    self.assertEqual(data['tests'], [])
+                    self.assertEqual([t['name'] for t in data['unmatched']], ['dup test'])
+
+            with self.subTest(fmt=fmt, mode='only-mixed-at-head'):
+                p, data = self.run_rob('main', cwd=sub, env_extra={'DUP_MODE': 'only-mixed-at-head'})
+                self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+                self.assertEqual(data['verdict'], 'inconclusive')
+                self.assertEqual(data['tests'], [])
+
+            with self.subTest(fmt=fmt, mode='both-pass-at-head'):
+                p, data = self.run_rob('main', cwd=sub, env_extra={'DUP_MODE': 'both-pass-at-head'})
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(data['verdict'], 'reproduced')
+                self.assertEqual([t['name'] for t in data['tests']], ['dup test'])
+                self.assertEqual(data['unmatched'], [])
+
+    def test_strips_inherited_git_env_vars_in_script_and_test_git_helper(self):
+        decoy = os.path.join(self.tmp, 'decoy-repo')
+        os.makedirs(decoy)
+        git(decoy, 'init', '-q', '-b', 'decoy')
+        write(os.path.join(decoy, 'x.txt'), 'decoy\n')
+        git(decoy, 'add', '-A')
+        git(decoy, 'commit', '-q', '-m', 'decoy init')
+
+        git_vars = (
+            'GIT_DIR',
+            'GIT_WORK_TREE',
+            'GIT_INDEX_FILE',
+            'GIT_OBJECT_DIRECTORY',
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+            'GIT_COMMON_DIR',
+            'GIT_NAMESPACE',
+        )
+        poisoned = {
+            'GIT_DIR': os.path.join(decoy, '.git'),
+            'GIT_WORK_TREE': decoy,
+            'GIT_INDEX_FILE': os.path.join(decoy, '.git', 'index'),
+            'GIT_OBJECT_DIRECTORY': os.path.join(decoy, '.git', 'objects'),
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES': os.path.join(decoy, '.git', 'objects'),
+            'GIT_COMMON_DIR': os.path.join(decoy, '.git'),
+            'GIT_NAMESPACE': 'bogus-ns',
+        }
+
+        env_log = os.path.join(self.tmp, 'git-env.jsonl')
+        setup_script = os.path.join(self.tmp, 'check_setup_env.py')
+        write(setup_script, (
+            '#!/usr/bin/env python3\n'
+            'import json, os\n'
+            f'seen = {{k: os.environ[k] for k in {git_vars!r} if k in os.environ}}\n'
+            f'with open({env_log!r}, "a", encoding="utf-8") as f:\n'
+            '    f.write(json.dumps({"phase": "setup", "seen": seen}) + "\\n")\n'
+        ))
+        os.chmod(setup_script, 0o755)
+
+        runner_wrap = os.path.join(self.tmp, 'check_runner_env.py')
+        write(runner_wrap, (
+            '#!/usr/bin/env python3\n'
+            'import json, os, subprocess, sys\n'
+            f'seen = {{k: os.environ[k] for k in {git_vars!r} if k in os.environ}}\n'
+            f'with open({env_log!r}, "a", encoding="utf-8") as f:\n'
+            '    f.write(json.dumps({"phase": "runner", "seen": seen}) + "\\n")\n'
+            f'sys.exit(subprocess.call([sys.executable, {self.runner!r}, *sys.argv[1:]]))\n'
+        ))
+        os.chmod(runner_wrap, 0o755)
+
+        self.commit_config(
+            run_cmd=f'{sys.executable} {runner_wrap} jest-json {{out}} {{files}}',
+            extra_yaml=f'worktree_setup: {sys.executable} {setup_script}\n',
+        )
+        self.make_fix_branch(test_spec={
+            'tests': {'repro': {'pass_if_contains': ['src/app.ts', 'FIXED'], 'fail_msg': 'old bug'}},
+        })
+
+        p, data = self.run_rob('main', env_extra=poisoned)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(data['verdict'], 'reproduced')
+
+        with open(env_log, encoding='utf-8') as f:
+            entries = [json.loads(line) for line in f]
+        self.assertEqual([e['phase'] for e in entries], ['runner', 'setup', 'runner'])
+        for e in entries:
+            self.assertEqual(e['seen'], {}, f'leaked GIT_* vars in {e["phase"]}: {e["seen"]}')
+
+        # Also verify the test file's own git() helper strips all 7 inherited GIT_* vars.
+        old_env = {k: os.environ.get(k) for k in git_vars}
+        try:
+            os.environ.update(poisoned)
+            top = os.path.realpath(git(self.repo, 'rev-parse', '--show-toplevel').strip())
+            self.assertEqual(top, os.path.realpath(self.repo))
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_overlay_applies_checkout_filters_eol_and_smudge_preserving_symlinks(self):
+        clean_py = os.path.join(self.tmp, 'lfs_clean.py')
+        smudge_py = os.path.join(self.tmp, 'lfs_smudge.py')
+        write(clean_py, (
+            '#!/usr/bin/env python3\n'
+            'import sys\n'
+            'sys.stdout.write(sys.stdin.read().replace("SMUDGED_PAYLOAD", "LFS_POINTER"))\n'
+        ))
+        write(smudge_py, (
+            '#!/usr/bin/env python3\n'
+            'import sys\n'
+            'sys.stdout.write(sys.stdin.read().replace("LFS_POINTER", "SMUDGED_PAYLOAD"))\n'
+        ))
+        os.chmod(clean_py, 0o755)
+        os.chmod(smudge_py, 0o755)
+
+        git(self.repo, 'config', 'filter.fake-lfs.clean', f'{sys.executable} {clean_py}')
+        git(self.repo, 'config', 'filter.fake-lfs.smudge', f'{sys.executable} {smudge_py}')
+        write(os.path.join(self.repo, '.gitattributes'), (
+            'fixtures/lfs.dat filter=fake-lfs\n'
+            'fixtures/crlf.txt text eol=crlf\n'
+        ))
+
+        inspect_log = os.path.join(self.tmp, 'filter-inspect.json')
+        inspector = os.path.join(self.tmp, 'inspect_filters.py')
+        write(inspector, (
+            '#!/usr/bin/env python3\n'
+            'import json, os, subprocess, sys\n'
+            'cwd = os.getcwd()\n'
+            'if "BUG" in open(os.path.join(cwd, "src/app.ts"), encoding="utf-8").read():\n'
+            '    info = {\n'
+            '        "lfs": open(os.path.join(cwd, "fixtures/lfs.dat"), "rb").read().decode("utf-8"),\n'
+            '        "crlf": open(os.path.join(cwd, "fixtures/crlf.txt"), "rb").read().decode("utf-8"),\n'
+            '        "islink": os.path.islink(os.path.join(cwd, "fixtures/link.txt")),\n'
+            '        "target": os.readlink(os.path.join(cwd, "fixtures/link.txt")) if os.path.islink(os.path.join(cwd, "fixtures/link.txt")) else None,\n'
+            '    }\n'
+            f'    with open({inspect_log!r}, "w", encoding="utf-8") as f:\n'
+            '        json.dump(info, f)\n'
+            f'sys.exit(subprocess.call([sys.executable, {self.runner!r}, *sys.argv[1:]]))\n'
+        ))
+        os.chmod(inspector, 0o755)
+
+        self.configure(run_cmd=f'{sys.executable} {inspector} jest-json {{out}} {{files}}')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'base with attributes and config')
+
+        git(self.repo, 'switch', '-q', '-c', 'fix-filters')
+        write(os.path.join(self.repo, 'fixtures', 'lfs.dat'), 'SMUDGED_PAYLOAD\n')
+        os.makedirs(os.path.join(self.repo, 'fixtures'), exist_ok=True)
+        with open(os.path.join(self.repo, 'fixtures', 'crlf.txt'), 'wb') as f:
+            f.write(b'line1\r\nline2\r\n')
+        os.symlink('crlf.txt', os.path.join(self.repo, 'fixtures', 'link.txt'))
+        write(os.path.join(self.repo, 'src', 'app.test.ts'), json.dumps({
+            'tests': {
+                'lfs fixture smudged': {'pass_if_contains': ['fixtures/lfs.dat', 'SMUDGED_PAYLOAD']},
+                'crlf fixture readable': {'pass_if_contains': ['fixtures/crlf.txt', 'line1']},
+            },
+        }))
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'add filtered fixtures')
+        # Sanity check: raw git blob actually stores the clean/LF version.
+        self.assertEqual(git(self.repo, 'cat-file', 'blob', 'HEAD:fixtures/lfs.dat'), 'LFS_POINTER\n')
+
+        p, data = self.run_rob('main')
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(data['verdict'], 'passes-on-base')
+        with open(inspect_log, encoding='utf-8') as f:
+            info = json.load(f)
+        self.assertEqual(info['lfs'], 'SMUDGED_PAYLOAD\n')
+        self.assertEqual(info['crlf'], 'line1\r\nline2\r\n')
+        self.assertTrue(info['islink'])
+        self.assertEqual(info['target'], 'crlf.txt')
+
+    def test_first_sigterm_or_sigint_during_cleanup_does_not_abort_cleanup(self):
+        real_git = shutil.which('git')
+        self.assertIsNotNone(real_git)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig.name):
+                sub = os.path.join(self.tmp, f'cleanup-sig-{sig.name}')
+                shutil.copytree(self.repo, sub)
+                self.configure(repo=sub)
+                git(sub, 'add', '-A')
+                git(sub, 'commit', '-q', '-m', 'cfg')
+                git(sub, 'switch', '-q', '-c', 'fix-sig-cleanup')
+                write(os.path.join(sub, 'src', 'app.ts'), 'export const v = "FIXED";\n')
+                write(os.path.join(sub, 'src', 'app.test.ts'), json.dumps({
+                    'tests': {'repro': {'pass_if_contains': ['src/app.ts', 'FIXED'], 'fail_msg': 'old bug'}},
+                }))
+                git(sub, 'add', '-A')
+                git(sub, 'commit', '-q', '-m', 'fix: bug')
+                before_wts = worktrees_of(sub)
+
+                started = os.path.join(self.tmp, f'cleanup-started-{sig.name}')
+                go = os.path.join(self.tmp, f'cleanup-go-{sig.name}')
+                fake_bin = os.path.join(self.tmp, f'fake-bin-{sig.name}')
+                os.makedirs(fake_bin)
+                fake_git = os.path.join(fake_bin, 'git')
+                write(fake_git, (
+                    '#!/usr/bin/env python3\n'
+                    'import os, sys, time\n'
+                    'if len(sys.argv) >= 3 and sys.argv[1] == "worktree" and sys.argv[2] == "remove":\n'
+                    f'    with open({started!r}, "w", encoding="utf-8") as f:\n'
+                    '        f.write(sys.argv[-1])\n'
+                    '    deadline = time.monotonic() + 10\n'
+                    f'    while time.monotonic() < deadline and not os.path.exists({go!r}):\n'
+                    '        time.sleep(0.02)\n'
+                    f'os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n'
+                ))
+                os.chmod(fake_git, 0o755)
+
+                env = dict(os.environ)
+                env.pop('FOREMAN_CONFIG', None)
+                env['PATH'] = fake_bin + os.pathsep + env.get('PATH', '')
+                proc = subprocess.Popen(
+                    [sys.executable, SCRIPT, 'main'],
+                    cwd=sub, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                try:
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline and not os.path.exists(started) and proc.poll() is None:
+                        time.sleep(0.02)
+                    self.assertTrue(os.path.exists(started), 'cleanup git worktree remove never ran')
+                    with open(started, encoding='utf-8') as f:
+                        scratch_wt = f.read().strip()
+                    scratch_tmpdir = os.path.dirname(scratch_wt)
+
+                    proc.send_signal(sig)
+                    time.sleep(0.15)
+                    write(go, 'go\n')
+                    out, err = proc.communicate(timeout=15)
+                    self.assertEqual(proc.returncode, 0, out + err)
+                    self.assertNotIn('Traceback', err)
+                    self.assertEqual(worktrees_of(sub), before_wts)
+                    self.assertFalse(os.path.exists(scratch_tmpdir), f'tmpdir left behind: {scratch_tmpdir}')
+                    lines = [l for l in out.splitlines() if l.strip()]
+                    self.assertEqual(json.loads(lines[-1])['verdict'], 'reproduced')
+                finally:
+                    write(go, 'go\n')
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.communicate()
+
+    def test_wrong_config_types_return_inconclusive_exit_3_no_traceback(self):
+        self.make_fix_branch(test_spec={
+            'tests': {'t': {'pass_if_contains': ['src/app.ts', 'FIXED'], 'fail_msg': 'bug'}},
+        })
+        base_run = f'{sys.executable} {self.runner} jest-json {{out}} {{files}}'
+        bad_configs = [
+            ('run-list', (
+                '---\nregression_test:\n  run: [a, b]\n  format: jest-json\n  paths: "**/*.test.ts"\n---\n'
+            )),
+            ('format-list', (
+                f'---\nregression_test:\n  run: {base_run}\n  format: [jest-json]\n  paths: "**/*.test.ts"\n---\n'
+            )),
+            ('paths-dict', (
+                f'---\nregression_test:\n  run: {base_run}\n  format: jest-json\n  paths: {{a: b}}\n---\n'
+            )),
+            ('overlay-dict', (
+                f'---\nregression_test:\n  run: {base_run}\n  format: jest-json\n  paths: "**/*.test.ts"\n  overlay: {{a: b}}\n---\n'
+            )),
+            ('overlay-list-of-dict', (
+                f'---\nregression_test:\n  run: {base_run}\n  format: jest-json\n  paths: "**/*.test.ts"\n  overlay: [{{a: b}}]\n---\n'
+            )),
+            ('timeout-nan', (
+                f'---\nregression_test:\n  run: {base_run}\n  format: jest-json\n  paths: "**/*.test.ts"\n  timeout: nan\n---\n'
+            )),
+            ('timeout-inf', (
+                f'---\nregression_test:\n  run: {base_run}\n  format: jest-json\n  paths: "**/*.test.ts"\n  timeout: inf\n---\n'
+            )),
+            ('worktree-setup-list', (
+                f'---\nworktree_setup: [echo, hi]\nregression_test:\n  run: {base_run}\n  format: jest-json\n  paths: "**/*.test.ts"\n---\n'
+            )),
+            ('worktree-env-files-dict', (
+                f'---\nworktree_env_files: {{a: b}}\nregression_test:\n  run: {base_run}\n  format: jest-json\n  paths: "**/*.test.ts"\n---\n'
+            )),
+            ('worktree-env-files-list-of-dict', (
+                f'---\nworktree_env_files:\n  - a: b\nregression_test:\n  run: {base_run}\n  format: jest-json\n  paths: "**/*.test.ts"\n---\n'
+            )),
+        ]
+        for label, cfg_text in bad_configs:
+            with self.subTest(case=label):
+                cfg_path = os.path.join(self.tmp, f'bad-{label}.config.md')
+                write(cfg_path, cfg_text)
+                p, data = self.run_rob('main', env_extra={'FOREMAN_CONFIG': cfg_path})
+                self.assertEqual(p.returncode, 3, f'{label}: {p.stdout}\n{p.stderr}')
+                self.assertNotIn('Traceback', p.stderr)
+                self.assertIsNotNone(data, f'{label}: missing JSON line in {p.stdout!r}')
+                self.assertEqual(data['verdict'], 'inconclusive')
+                body = '\n'.join(p.stdout.splitlines()[:-1])
+                self.assertIn('INCONCLUSIVE:', body)
+
+    def test_overlay_and_filesystem_errors_return_inconclusive_exit_3_and_cleanup(self):
+        # Case 1: overlay filter error (smudge filter fails with non-zero exit).
+        sub1 = os.path.join(self.tmp, 'overlay-filter-err')
+        shutil.copytree(self.repo, sub1)
+        write(os.path.join(sub1, '.gitattributes'), 'fixtures/bad.dat filter=broken\n')
+        self.configure(repo=sub1)
+        git(sub1, 'add', '-A')
+        git(sub1, 'commit', '-q', '-m', 'base')
+        git(sub1, 'switch', '-q', '-c', 'fix-bad-filter')
+        write(os.path.join(sub1, 'fixtures', 'bad.dat'), 'data\n')
+        write(os.path.join(sub1, 'src', 'app.test.ts'), json.dumps({
+            'tests': {'t': {'status': 'passed'}},
+        }))
+        git(sub1, 'add', '-A')
+        git(sub1, 'commit', '-q', '-m', 'add fixture')
+        # Configure a broken required smudge filter after committing so overlay's cat-file --filters fails.
+        git(sub1, 'config', 'filter.broken.clean', 'cat')
+        git(sub1, 'config', 'filter.broken.smudge', 'exit 42')
+        git(sub1, 'config', 'filter.broken.required', 'true')
+        before_wts1 = worktrees_of(sub1)
+
+        p, data = self.run_rob('main', cwd=sub1)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertNotIn('Traceback', p.stderr)
+        self.assertIsNotNone(data)
+        self.assertEqual(data['verdict'], 'inconclusive')
+        self.assertIn('INCONCLUSIVE:', '\n'.join(p.stdout.splitlines()[:-1]))
+        self.assertEqual(worktrees_of(sub1), before_wts1)
+
+        # Case 2: filesystem permission error while writing overlaid file in scratch worktree.
+        sub2 = os.path.join(self.tmp, 'overlay-fs-err')
+        shutil.copytree(self.repo, sub2)
+        setup_ro = os.path.join(self.tmp, 'make_ro.py')
+        write(setup_ro, (
+            '#!/usr/bin/env python3\n'
+            'import os, sys\n'
+            'd = os.path.join(sys.argv[1], "fixtures")\n'
+            'os.makedirs(d, exist_ok=True)\n'
+            'os.chmod(d, 0o555)\n'
+        ))
+        os.chmod(setup_ro, 0o755)
+        self.configure(repo=sub2, extra_yaml=f'worktree_setup: {sys.executable} {setup_ro} "{{worktree}}"\n')
+        git(sub2, 'add', '-A')
+        git(sub2, 'commit', '-q', '-m', 'base')
+        git(sub2, 'switch', '-q', '-c', 'fix-fs-err')
+        write(os.path.join(sub2, 'fixtures', 'data.json'), 'NEW\n')
+        write(os.path.join(sub2, 'src', 'app.test.ts'), json.dumps({
+            'tests': {'t': {'status': 'passed'}},
+        }))
+        git(sub2, 'add', '-A')
+        git(sub2, 'commit', '-q', '-m', 'add fixture')
+        before_wts2 = worktrees_of(sub2)
+
+        p, data = self.run_rob('main', cwd=sub2)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertNotIn('Traceback', p.stderr)
+        self.assertIsNotNone(data)
+        self.assertEqual(data['verdict'], 'inconclusive')
+        self.assertIn('INCONCLUSIVE:', '\n'.join(p.stdout.splitlines()[:-1]))
+        self.assertEqual(worktrees_of(sub2), before_wts2)
+
+    def test_pid_is_dead_treats_zombie_as_dead_and_wait_polls(self):
+        from unittest import mock
+
+        # Zombie: os.kill(pid, 0) succeeds, ps reports Z/Z+ -> treated as dead.
+        for stat_out in ('Z\n', 'Z+\n', 'ZN\n', '  Z  \n'):
+            with self.subTest(stat=stat_out.strip()):
+                fake_ps = subprocess.CompletedProcess(['ps'], 0, stdout=stat_out, stderr='')
+                with mock.patch('os.kill', return_value=None), mock.patch('subprocess.run', return_value=fake_ps) as m_run:
+                    self.assertTrue(pid_is_dead(99999))
+                    m_run.assert_called_once_with(
+                        ['ps', '-o', 'stat=', '-p', '99999'],
+                        capture_output=True, text=True,
+                    )
+
+        # Alive: os.kill succeeds, ps reports S+ -> not dead.
+        alive_ps = subprocess.CompletedProcess(['ps'], 0, stdout='S+\n', stderr='')
+        with mock.patch('os.kill', return_value=None), mock.patch('subprocess.run', return_value=alive_ps):
+            self.assertFalse(pid_is_dead(99999))
+
+        # Reaped between os.kill and ps: ps exits non-zero -> dead.
+        gone_ps = subprocess.CompletedProcess(['ps'], 1, stdout='', stderr='')
+        with mock.patch('os.kill', return_value=None), mock.patch('subprocess.run', return_value=gone_ps):
+            self.assertTrue(pid_is_dead(99999))
+
+        # Polling transitions from alive -> zombie within timeout.
+        seq = [alive_ps, alive_ps, subprocess.CompletedProcess(['ps'], 0, stdout='Z\n', stderr='')]
+        with mock.patch('os.kill', return_value=None), mock.patch('subprocess.run', side_effect=seq):
+            self.assertTrue(wait_pid_dead(99999, timeout=2.0))
 
 
 if __name__ == '__main__':

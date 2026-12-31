@@ -16,6 +16,7 @@ Exit codes:
 143  terminated (SIGTERM)
 """
 import json
+import math
 import os
 import re
 import shlex
@@ -31,15 +32,52 @@ import xml.etree.ElementTree as ET
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cfg  # noqa: E402
-import state  # noqa: E402
 
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
-RANK = {'skipped': 0, 'passed': 1, 'failed': 2}
 DEFAULT_TIMEOUT_MIN = 15.0
 SUPPORT_DIRS = frozenset({'__snapshots__', '__fixtures__', '__mocks__', 'fixtures', 'testdata'})
+GIT_ENV_VARS = (
+    'GIT_DIR',
+    'GIT_WORK_TREE',
+    'GIT_INDEX_FILE',
+    'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_COMMON_DIR',
+    'GIT_NAMESPACE',
+)
 
 
-class _Terminated(Exception):
+def clean_env(base_env=None):
+    env = dict(os.environ if base_env is None else base_env)
+    for k in GIT_ENV_VARS:
+        env.pop(k, None)
+    return env
+
+
+def run_git(cwd, *args, timeout=10):
+    try:
+        p = subprocess.run(
+            ['git', *args], cwd=cwd, env=clean_env(),
+            capture_output=True, text=True, errors='surrogateescape', timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def git_toplevel(path):
+    out = run_git(path, 'rev-parse', '--show-toplevel')
+    return out.strip() if out else None
+
+
+def git_main_checkout(path):
+    for line in (run_git(path, 'worktree', 'list', '--porcelain') or '').splitlines():
+        if line.startswith('worktree '):
+            return line[len('worktree '):]
+    return None
+
+
+class _Terminated(BaseException):
     def __init__(self, signum):
         self.signum = signum
 
@@ -70,14 +108,22 @@ def glob_match(path, pattern):
     return bool(glob_re(pattern).match(path))
 
 
-def parse_paths(raw):
+def parse_string_list(raw, allow_comma=False):
+    if raw is None:
+        return [], None
+    if isinstance(raw, str):
+        items = raw.split(',') if allow_comma else [raw]
+        return [p.strip() for p in items if p.strip()], None
     if isinstance(raw, list):
-        items = raw
-    elif isinstance(raw, str):
-        items = raw.split(',')
-    else:
-        return []
-    return [p.strip() for p in items if isinstance(p, str) and p.strip()]
+        if any(not isinstance(x, str) for x in raw):
+            return None, 'expected string or list of strings'
+        return [p.strip() for p in raw if p.strip()], None
+    return None, f'expected string or list of strings, got {type(raw).__name__}'
+
+
+def parse_paths(raw):
+    items, err = parse_string_list(raw, allow_comma=True)
+    return [] if err else items
 
 
 def matches_paths(rel_path, patterns):
@@ -108,7 +154,7 @@ def env_file_exempt(rel_path, env_files):
 def dirty_tracked_files(top, env_files):
     p = subprocess.run(
         ['git', 'status', '--porcelain', '-z', '--untracked-files=no'],
-        cwd=top, capture_output=True,
+        cwd=top, env=clean_env(), capture_output=True,
     )
     if p.returncode != 0:
         return None
@@ -136,33 +182,43 @@ def is_support_dir_path(rel_path):
     return any(part in SUPPORT_DIRS for part in parts)
 
 
-def changed_amrt_files(top, mb, head):
+def diff_changes(top, mb, head):
     p = subprocess.run(
-        ['git', 'diff', '--name-status', '-z', '--diff-filter=AMRT', '-M', mb, head],
-        cwd=top, capture_output=True,
+        ['git', 'diff', '--name-status', '-z', '--diff-filter=AMRTD', '-M', mb, head],
+        cwd=top, env=clean_env(), capture_output=True,
     )
     if p.returncode != 0:
         return None
     tokens = p.stdout.decode('utf-8', 'surrogateescape').split('\0')
-    files, i = [], 0
+    amrt, removed, i = [], [], 0
     while i < len(tokens):
         status = tokens[i]
         if not status:
             i += 1
             continue
         i += 1
-        if status.startswith('R') or status.startswith('C'):
+        if status.startswith('R'):
             if i + 1 >= len(tokens):
                 break
-            path = tokens[i + 1]
+            removed.append(tokens[i])
+            amrt.append(tokens[i + 1])
             i += 2
+        elif status.startswith('C'):
+            if i + 1 >= len(tokens):
+                break
+            amrt.append(tokens[i + 1])
+            i += 2
+        elif status.startswith('D'):
+            if i >= len(tokens):
+                break
+            removed.append(tokens[i])
+            i += 1
         else:
             if i >= len(tokens):
                 break
-            path = tokens[i]
+            amrt.append(tokens[i])
             i += 1
-        files.append(path)
-    return sorted(set(files))
+    return sorted(set(amrt)), sorted(set(removed))
 
 
 def sub_command(template, single_vals, list_vals=None):
@@ -251,8 +307,17 @@ def to_rel(raw_path, checkout_root):
 
 def record_test(tests, key, status, failure=''):
     prev = tests.get(key)
-    if prev is None or RANK[status] > RANK[prev['status']]:
+    if prev is None:
         tests[key] = {'status': status, 'failure': failure}
+        return
+    ps = prev['status']
+    if status == 'failed':
+        if ps != 'failed' or (not prev['failure'] and failure):
+            tests[key] = {'status': 'failed', 'failure': failure}
+    elif ps == 'failed':
+        return
+    elif ps != status:
+        tests[key] = {'status': 'mixed', 'failure': ''}
 
 
 def parse_jest_json(path, checkout_root):
@@ -407,6 +472,39 @@ def kill_group(proc):
             pass
 
 
+def _make_tree_writable(root):
+    for dirpath, dirnames, _ in os.walk(root, followlinks=False):
+        try:
+            st = os.lstat(dirpath)
+            if stat.S_ISDIR(st.st_mode):
+                os.chmod(dirpath, st.st_mode | 0o700)
+        except OSError:
+            pass
+        for d in dirnames:
+            p = os.path.join(dirpath, d)
+            try:
+                st = os.lstat(p)
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(p, st.st_mode | 0o700)
+            except OSError:
+                pass
+
+
+def _rmtree_force(path):
+    def onerror(func, p, _exc_info):
+        for target in (os.path.dirname(p), p):
+            try:
+                os.chmod(target, 0o700)
+            except OSError:
+                pass
+        try:
+            func(p)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=onerror)
+
+
 class Context:
     def __init__(self, top):
         self.top = top
@@ -417,7 +515,7 @@ class Context:
 
     def run_cmd(self, argv, cwd, timeout_s):
         proc = subprocess.Popen(
-            argv, cwd=cwd, start_new_session=True,
+            argv, cwd=cwd, env=clean_env(), start_new_session=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.active_proc = proc
@@ -445,15 +543,21 @@ class Context:
             kill_group(self.active_proc)
             self.active_proc = None
         if self.scratch_wt:
-            subprocess.run(
+            p = subprocess.run(
                 ['git', 'worktree', 'remove', '--force', '--force', self.scratch_wt],
-                cwd=self.top, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                cwd=self.top, env=clean_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
+            if p.returncode != 0 and os.path.exists(self.scratch_wt):
+                _make_tree_writable(self.scratch_wt)
+                subprocess.run(
+                    ['git', 'worktree', 'remove', '--force', '--force', self.scratch_wt],
+                    cwd=self.top, env=clean_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
             if os.path.exists(self.scratch_wt):
-                shutil.rmtree(self.scratch_wt, ignore_errors=True)
+                _rmtree_force(self.scratch_wt)
             self.scratch_wt = None
         if self.tmpdir and os.path.exists(self.tmpdir):
-            shutil.rmtree(self.tmpdir, ignore_errors=True)
+            _rmtree_force(self.tmpdir)
             self.tmpdir = None
 
 
@@ -503,7 +607,7 @@ def _prepare_parent_dirs(scratch_wt, parts):
 def _head_tree_entry(top, rel):
     p = subprocess.run(
         ['git', 'ls-tree', '-z', 'HEAD', '--', rel],
-        cwd=top, capture_output=True,
+        cwd=top, env=clean_env(), capture_output=True,
     )
     if p.returncode != 0 or not p.stdout:
         raise RuntimeError(f'failed to inspect HEAD:{rel}')
@@ -519,25 +623,26 @@ def _head_tree_entry(top, rel):
 
 def _overlay_submodule(top, scratch_wt, rel, dst, oid, parts):
     src_sub = os.path.join(top, rel)
+    env = clean_env()
     has_local_commit = (
         os.path.isdir(src_sub)
         and not os.path.islink(src_sub)
         and os.path.exists(os.path.join(src_sub, '.git'))
         and subprocess.run(
             ['git', 'cat-file', '-e', f'{oid}^{{commit}}'],
-            cwd=src_sub, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=src_sub, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         ).returncode == 0
     )
     if has_local_commit:
         p = subprocess.run(
             ['git', 'clone', '-q', '--local', '--no-checkout', src_sub, dst],
-            capture_output=True,
+            env=env, capture_output=True,
         )
         if p.returncode != 0:
             raise RuntimeError(f'failed to clone submodule {rel}')
         p = subprocess.run(
             ['git', 'checkout', '-q', '--detach', oid],
-            cwd=dst, capture_output=True,
+            cwd=dst, env=env, capture_output=True,
         )
         if p.returncode != 0:
             raise RuntimeError(f'failed to checkout submodule {rel} at {oid}')
@@ -547,14 +652,43 @@ def _overlay_submodule(top, scratch_wt, rel, dst, oid, parts):
     index_conflicts = ['/'.join(parts[:i]) for i in range(1, len(parts))] + [rel]
     subprocess.run(
         ['git', 'rm', '-rf', '--cached', '--ignore-unmatch', '--', *index_conflicts],
-        cwd=scratch_wt, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd=scratch_wt, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     p = subprocess.run(
         ['git', 'update-index', '--add', '--cacheinfo', f'160000,{oid},{rel}'],
-        cwd=scratch_wt, capture_output=True,
+        cwd=scratch_wt, env=env, capture_output=True,
     )
     if p.returncode != 0:
         raise RuntimeError(f'failed to record gitlink {rel}')
+
+
+def remove_support_files(scratch_wt, rel_paths):
+    for rel in rel_paths:
+        parts = rel.split('/')
+        if not parts or any(c in ('', '.', '..') for c in parts):
+            raise RuntimeError(f'unsafe relative path: {rel!r}')
+        cur = scratch_wt
+        ancestors = []
+        aborted = False
+        for comp in parts[:-1]:
+            cur = os.path.join(cur, comp)
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                aborted = True
+                break
+            if not stat.S_ISDIR(st.st_mode):
+                aborted = True
+                break
+            ancestors.append(cur)
+        if aborted:
+            continue
+        _remove_path(os.path.join(cur, parts[-1]))
+        for d in reversed(ancestors):
+            try:
+                os.rmdir(d)
+            except OSError:
+                break
 
 
 def overlay_files(top, scratch_wt, rel_paths):
@@ -568,12 +702,19 @@ def overlay_files(top, scratch_wt, rel_paths):
         if mode == '160000' or obj_type == 'commit':
             _overlay_submodule(top, scratch_wt, rel, dst, oid, parts)
             continue
-        p = subprocess.run(['git', 'cat-file', 'blob', oid], cwd=top, capture_output=True)
-        if p.returncode != 0:
-            raise RuntimeError(f'failed to read HEAD:{rel}')
         if mode == '120000':
+            p = subprocess.run(['git', 'cat-file', 'blob', oid], cwd=top, env=clean_env(), capture_output=True)
+            if p.returncode != 0:
+                raise RuntimeError(f'failed to read HEAD:{rel}')
             os.symlink(p.stdout, os.fsencode(dst))
         else:
+            p = subprocess.run(
+                ['git', 'cat-file', '--filters', f'HEAD:{rel}'],
+                cwd=top, env=clean_env(), capture_output=True,
+            )
+            if p.returncode != 0:
+                err = first_line(p.stderr.decode('utf-8', 'replace'))
+                raise RuntimeError(f'failed to filter HEAD:{rel}' + (f': {err}' if err else ''))
             file_mode = 0o755 if mode == '100755' else 0o644
             fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, file_mode)
             try:
@@ -588,17 +729,32 @@ def overlay_files(top, scratch_wt, rel_paths):
 
 
 def run_check(base_ref):
-    top = state.toplevel(os.getcwd())
+    top = git_toplevel(os.getcwd())
     if not top:
         print('red-on-base: not in a git repository', file=sys.stderr)
         return 2
     top = os.path.realpath(top)
-    main = os.path.realpath(state.main_checkout(top) or top)
-    config = cfg.load(main)
+    main = os.path.realpath(git_main_checkout(top) or top)
+    try:
+        config = cfg.load(main)
+    except (OSError, ValueError) as e:
+        head_s = (run_git(top, 'rev-parse', 'HEAD') or '').strip()
+        mb_s = (run_git(top, 'merge-base', base_ref, 'HEAD') or '').strip()
+        reason = first_line(str(e)) or type(e).__name__
+        return emit('inconclusive', mb_s, head_s, [], [],
+                    [f'INCONCLUSIVE: failed to load foreman config: {reason}'], 3)
+    if not isinstance(config, dict):
+        head_s = (run_git(top, 'rev-parse', 'HEAD') or '').strip()
+        mb_s = (run_git(top, 'merge-base', base_ref, 'HEAD') or '').strip()
+        return emit('inconclusive', mb_s, head_s, [], [],
+                    ['INCONCLUSIVE: invalid foreman config'], 3)
 
-    env_files = config.get('worktree_env_files') or []
-    if isinstance(env_files, str):
-        env_files = [env_files]
+    env_files, env_files_err = parse_string_list(config.get('worktree_env_files'), allow_comma=False)
+    if env_files_err:
+        head_s = (run_git(top, 'rev-parse', 'HEAD') or '').strip()
+        mb_s = (run_git(top, 'merge-base', base_ref, 'HEAD') or '').strip()
+        return emit('inconclusive', mb_s, head_s, [], [],
+                    [f'INCONCLUSIVE: invalid worktree_env_files config ({env_files_err})'], 3)
     dirty = dirty_tracked_files(top, env_files)
     if dirty is None:
         print('red-on-base: failed to inspect git status', file=sys.stderr)
@@ -607,8 +763,8 @@ def run_check(base_ref):
         print('red-on-base: uncommitted changes to tracked files: ' + ', '.join(dirty[:10]), file=sys.stderr)
         return 2
 
-    head = (state.git(top, 'rev-parse', 'HEAD') or '').strip()
-    mb = (state.git(top, 'merge-base', base_ref, 'HEAD') or '').strip()
+    head = (run_git(top, 'rev-parse', 'HEAD') or '').strip()
+    mb = (run_git(top, 'merge-base', base_ref, 'HEAD') or '').strip()
     if not head or not mb:
         print(f'red-on-base: cannot resolve merge-base of {base_ref!r} and HEAD', file=sys.stderr)
         return 2
@@ -617,10 +773,24 @@ def run_check(base_ref):
     if not isinstance(rt, dict):
         return emit('inconclusive', mb, head, [], [],
                     ['INCONCLUSIVE: regression_test is not configured'], 3)
-    run_tpl = (rt.get('run') or '').strip()
-    fmt = (rt.get('format') or '').strip()
-    patterns = parse_paths(rt.get('paths'))
-    overlay_patterns = parse_paths(rt.get('overlay'))
+    raw_run = rt.get('run')
+    if raw_run is not None and not isinstance(raw_run, str):
+        return emit('inconclusive', mb, head, [], [],
+                    [f'INCONCLUSIVE: invalid regression_test.run (expected string, got {type(raw_run).__name__})'], 3)
+    raw_fmt = rt.get('format')
+    if raw_fmt is not None and not isinstance(raw_fmt, str):
+        return emit('inconclusive', mb, head, [], [],
+                    [f'INCONCLUSIVE: invalid regression_test.format (expected string, got {type(raw_fmt).__name__})'], 3)
+    run_tpl = (raw_run or '').strip()
+    fmt = (raw_fmt or '').strip()
+    patterns, paths_err = parse_string_list(rt.get('paths'), allow_comma=True)
+    if paths_err:
+        return emit('inconclusive', mb, head, [], [],
+                    [f'INCONCLUSIVE: invalid regression_test.paths ({paths_err})'], 3)
+    overlay_patterns, overlay_err = parse_string_list(rt.get('overlay'), allow_comma=True)
+    if overlay_err:
+        return emit('inconclusive', mb, head, [], [],
+                    [f'INCONCLUSIVE: invalid regression_test.overlay ({overlay_err})'], 3)
     if not run_tpl or fmt not in ('jest-json', 'junit') or not patterns:
         return emit('inconclusive', mb, head, [], [],
                     ['INCONCLUSIVE: regression_test config is incomplete (needs run, format jest-json|junit, paths)'], 3)
@@ -628,18 +798,27 @@ def run_check(base_ref):
     if raw_timeout in (None, ''):
         raw_timeout = DEFAULT_TIMEOUT_MIN
     try:
+        if isinstance(raw_timeout, bool):
+            raise TypeError('bool')
         timeout_min = float(raw_timeout)
-        if timeout_min <= 0:
-            raise ValueError('non-positive')
+        if not math.isfinite(timeout_min) or timeout_min <= 0:
+            raise ValueError('non-positive or non-finite')
     except (TypeError, ValueError):
         return emit('inconclusive', mb, head, [], [],
                     [f'INCONCLUSIVE: invalid regression_test.timeout: {raw_timeout!r}'], 3)
     timeout_s = timeout_min * 60.0
+    raw_wt_setup = config.get('worktree_setup')
+    if raw_wt_setup is not None and not isinstance(raw_wt_setup, str):
+        return emit('inconclusive', mb, head, [], [],
+                    [f'INCONCLUSIVE: invalid worktree_setup (expected string, got {type(raw_wt_setup).__name__})'], 3)
+    wt_setup = (raw_wt_setup or '').strip()
 
-    changed = changed_amrt_files(top, mb, head)
-    if changed is None:
+    changes = diff_changes(top, mb, head)
+    if changes is None:
         print('red-on-base: failed to compute changed files', file=sys.stderr)
         return 2
+    changed, removed = changes
+    amrt_set = set(changed)
     test_files = [p for p in changed if matches_paths(p, patterns)]
     if not test_files:
         return emit('no-test', mb, head, [], [],
@@ -648,6 +827,11 @@ def run_check(base_ref):
     support_files = [
         p for p in changed
         if p not in test_set and (is_support_dir_path(p) or matches_paths(p, overlay_patterns))
+    ]
+    removed_support_files = [
+        p for p in removed
+        if p not in amrt_set and not matches_paths(p, patterns)
+        and (is_support_dir_path(p) or matches_paths(p, overlay_patterns))
     ]
 
     ctx = Context(top)
@@ -706,7 +890,6 @@ def run_check(base_ref):
             return emit('inconclusive', mb, head, [], [],
                         [f'INCONCLUSIVE: failed to create scratch worktree at {mb[:12]}: {msg}'], 3)
 
-        wt_setup = (config.get('worktree_setup') or '').strip()
         if wt_setup:
             setup_cmd = sub_command(wt_setup, {'worktree': scratch_wt})
             setup_argv = ['bash', '-c', setup_cmd]
@@ -721,12 +904,16 @@ def run_check(base_ref):
             return emit('inconclusive', mb, head, [], [],
                         [f'INCONCLUSIVE: worktree_setup failed (exit {rc})' + (f': {why}' if why else '')], 3)
 
+        remove_support_files(scratch_wt, removed_support_files)
         overlay_files(top, scratch_wt, test_files + support_files)
 
         def with_support(lines):
+            out = list(lines)
             if support_files:
-                return lines + ['  overlaid support files: ' + ', '.join(support_files)]
-            return lines
+                out.append('  overlaid support files: ' + ', '.join(support_files))
+            if removed_support_files:
+                out.append('  removed support files: ' + ', '.join(removed_support_files))
+            return out
 
         base_abs = [os.path.join(scratch_wt, rel) for rel in test_files]
         base_cmd = sub_command(run_tpl, {'out': base_out}, {'files': base_abs})
@@ -806,10 +993,18 @@ def run_check(base_ref):
                     with_support([f'PASSES-ON-BASE: {len(base_passed)} test(s) passed at base ({mb[:12]})']), 1)
     except _Terminated as e:
         return 128 + e.signum
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        reason = first_line(str(e)) or type(e).__name__
+        return emit('inconclusive', mb, head, [], [],
+                    [f'INCONCLUSIVE: {reason}'], 3)
     finally:
-        ctx.cleanup()
-        signal.signal(signal.SIGTERM, old_term)
-        signal.signal(signal.SIGINT, old_int)
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            ctx.cleanup()
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
 
 
 def main(argv):
