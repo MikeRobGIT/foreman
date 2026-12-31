@@ -957,16 +957,21 @@ def cmd_next(store, args, explicit_session=False):
     limits, now = next_limits(store), time.time()
     session = store.sid if explicit_session or store.sid != default_session(store.dirs) else None
     same_session = store.sid == invoking_session(store.dirs)
+
+    def decide(b):
+        step = next_step(b, limits, now, session=session, same_session=True)
+        return step if same_session else _omit_hooks_cmd(step, store.sid)
+
     if args:
         if not NAME.fullmatch(args[0]):
             raise Usage(f'bad batch name: {args[0]}')
         b = store.read(args[0] + '.json')
         if b is None:
             raise Fail(f'no batch {args[0]} in session {store.sid}')
-        print(format_next(b['batch'], *next_step(b, limits, now, session=session, same_session=same_session)))
+        print(format_next(b['batch'], *decide(b)))
         return
     for b in store.batches():
-        step = next_step(b, limits, now, session=session, same_session=same_session)
+        step = decide(b)
         if step[0] == 'done':
             continue
         print(format_next(b['batch'], *step))

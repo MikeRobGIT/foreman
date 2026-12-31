@@ -1735,6 +1735,7 @@ class NextCliTest(Base):
             (('next', self.b1, '--session', 'S1'), dict(self.env, FOREMAN_SESSION='S2'), 'S1'),
             (('next', self.b1, '--session', 'S1'), self.env, 'S1'),
             (('next', self.b1, '--session', 'S2'), self.env, 'S2'),   # two live runs: which one is asking is a guess
+            (('next', self.b1), self.env, 'S2'),
             (('next', self.b1, '--session', 'S2'), dict(self.env, FOREMAN_SESSION='S1'), 'S2'),
             (('next', self.b1, '--session', 'S1_alias'), dict(self.env, FOREMAN_SESSION='S2'), 'S1'),
         ):
@@ -1753,7 +1754,6 @@ class NextCliTest(Base):
             (('next', self.b1, '--session', 'S1'), dict(self.env, FOREMAN_SESSION='S1_alias')),
             (('next', self.b1, '--session', 'S1_alias'), dict(self.env, FOREMAN_SESSION='S1_alias')),
             (('next', self.b1), dict(self.env, FOREMAN_SESSION='S1_alias')),
-            (('next', self.b1), self.env),
         ):
             p = self.run_cli(*args, env=env)
             self.assertEqual(p.returncode, 0, (args, p.stderr))
@@ -1761,6 +1761,12 @@ class NextCliTest(Base):
             self.assertIn('  release: ', line, args)
             self.assertIn(f'  | python3 {SCRIPTS}/hooks.py release {self.b1} {SHA1}', line, args)
             self.assertNotIn('--session', line, args)
+
+        # One live run: the invoking session is known without FOREMAN_SESSION
+        for run in ('S1', 'S1_alias'):
+            os.remove(os.path.join(self.dirs[0], 'runs', run + '.json'))
+        line = self.run_cli('next', self.b1).stdout
+        self.assertIn(f'  | python3 {SCRIPTS}/hooks.py release {self.b1} {SHA1}', line)
 
 
 if __name__ == '__main__':

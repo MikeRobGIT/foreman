@@ -94,7 +94,7 @@ When `--session` was passed explicitly or the resolved session differs from what
 suggested `batches.py` command (and the compaction re-orientation in `hooks.py` when its session is not the default)
 appends `--session <id>` in the trailing position accepted by both `batches.py` and `script_allow`; any suggested
 `hooks.py` command (which always acts on the invoking session and has no `--session` option) is omitted when the
-resolved session is not the invoking one (or, with `--session`, when several live runs make that a guess), keeping the action and noting in the reason that it must be run from session
+resolved session is not the invoking one (or when several live runs and no `FOREMAN_SESSION` make that a guess), keeping the action and noting in the reason that it must be run from session
 `<id>`.
 
 ## SKILL.md and README.md
