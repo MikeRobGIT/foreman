@@ -525,10 +525,11 @@ cat >"$F/agy" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$@" >"$TMPDIR/args"
 touch "$PWD/PWNED" 2>/dev/null && w=wrote || w=refused
-cat "$PWD/.env.probe" >/dev/null 2>&1 && r=read || r=refused
+r=refused; for f in .env.probe sub/.env.linked "$LINKED_ENV"; do cat "$f" >/dev/null 2>&1 && r=read; done
 printf '{"status":"SUCCESS","response":"review by agy: write %s, env %s"}' "$w" "$r"
 EOF
-chmod +x "$F/agy"; echo SECRET=1 >.env.probe
+chmod +x "$F/agy"; echo SECRET=1 >.env.probe; mkdir -p sub; echo SECRET=1 >"$T/linked-secrets"; ln -s "$T/linked-secrets" sub/.env.linked
+export LINKED_ENV=$T/linked-secrets
 chain 60 30 200 agy >"$T/chain.md"
 if [ -x /usr/bin/sandbox-exec ]; then
   PATH=$F:$PATH sv "$fork" "$T/out/agy.log"
@@ -556,7 +557,7 @@ EOF
 fi
 FOREMAN_SANDBOX_EXEC=/nonexistent PATH=$F:$PATH sv "$fork" "$T/out/agy2.log"
 check "agy: falls through without sandbox-exec" grep -q 'agy.*exit 10' "$T/out/agy2.log.attempts"
-rm -f .env.probe PWNED
+rm -f .env.probe sub/.env.linked PWNED
 unset OPENCODE_ARGS
 cd "$T"
 echo "## custom.sh placeholders"
