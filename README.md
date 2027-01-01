@@ -123,7 +123,7 @@ and logout leave a run another live session may still own; a marker no session h
 | `backlog_check` | foreman repo | after an Edit/Write of the backlog, problem rows (wrong `\|` count, duplicate ids) are reported back, and so are dependency problems and a row marked `done` ahead of a `Depends on` row (a note only, never a denial) |
 | `worker_briefing` | tagged workers | a subagent whose prompt starts `foreman-worker: <batch>` gets the Worker contract, rendered |
 | `report_check` | tagged workers | a tagged worker's final report must end with a valid `json` block that `bk.py --dry-run` accepts; it is sent back once |
-| `script_allow` | run | `gate-lock.sh`, `wt-setup.sh`, `review.sh`, `bk.py`, `hooks.py` and `batches.py` (main session only) run without a permission prompt, in strict shapes only; so does the read-only `backlog.py ready` |
+| `script_allow` | run | `gate-lock.sh`, `wt-setup.sh`, `review.sh`, `bk.py`, `hooks.py` and `batches.py` (main session only) run without a permission prompt, in strict shapes only; so do the read-only `backlog.py ready` and `pr-wait.py` |
 | `spec_gate` | run, `spec-phase` workers | edits and commits stay in `design_spec_dir`, and nothing is pushed, until the orchestrator runs `hooks.py release <batch> <sha>` |
 | `batch_state` | run, orchestrator | a worker's `batches.py` call is denied; at the spec checkpoint every question is denied until the current `batches.py table checkpoint` is in the orchestrator's text, pasted in a message of its own (a table not yet in the transcript is denied too; the hook never edits the question; the third try against one unchanged table goes through); a `run-end` before `batches.py table report` is in the orchestrator's text leaves the report owed, and the end of the turn (a `Stop` hook) hands it back once, then lets the session stop; TaskStop is refused with no id or with a batch name, and for a worker before `hooks.py stopping` (an id it doesn't know passes); `hooks.py release` needs a passed batch at its reviewed SHA and, in a manual run, the checkpoint table pasted after the pass |
 | `status_pane` | run | a band above the prompt: one line per batch (its status with the round or PR, and for a PR its CI, bots, unresolved threads and merge state); without batch files, one line per worker worktree |
@@ -262,10 +262,36 @@ exit 0 with the review in `<log>`, exit 10 to fall through. Add `# foreman: no-s
 nothing until it finishes, and `# foreman: reads-repo` if the reviewer reads the repo itself: only those run in
 spec mode (`FOREMAN_REVIEW_MODE=spec`; `_lib.sh` makes the others fall through).
 
+## Waiting for bots and CI
+
+Step 7 and W4.1 run `scripts/pr-wait.py <pr> <sha> [--interval 60] [--max-minutes N] [--once]` in the background
+instead of polling `gh` by hand. It only reads GitHub. Its last line is JSON
+(`{verdict, pr, sha, checks, bots, waited_minutes, detail}`), and its exit code says what happened:
+
+| exit | verdict | exit | verdict |
+|---|---|---|---|
+| 0 | `ready` | 6 | `conflict` |
+| 2 | `usage` | 7 | `closed` |
+| 3 | `ci-failed` | 8 | `ceiling` (waited too long) |
+| 4 | `head-moved` | 9 | `query-failed` |
+| 5 | `waiting` (`--once`, or `--max-minutes` ran out) | | |
+
+- **Checks.** It waits for `required_ci`, else the branch-protection checks, else every reported check. The last needs
+  the same passing set on two polls in a row, at least 30 seconds apart. No checks at all is never green. A required
+  check that was skipped or neutral passes and is listed; a failed check that isn't required is only listed.
+- **Unreadable branch protection.** A rate limit is a failed read. Any other refusal falls back to every reported
+  check and says so (`checks.protection: "unreadable"`): `ready` then covers only the checks that were reported.
+- **Bots.** Each `review_bots` entry counts as done when its latest check run on the SHA succeeded. Without such a
+  run, a review of the SHA or a comment made after it counts, but a quota or trial notice doesn't.
+- **Ceilings.** 90 minutes for a running check (from its start), and for a bot or a missing check (from when GitHub
+  received the SHA); 3 hours for a queued check. The times are kept in `<state dir>/pr-wait/`, so a restart loses
+  nothing.
+
 ## Scripts
 
 | script | use |
 |---|---|
+| `scripts/pr-wait.py <pr> <sha> [--interval 60] [--max-minutes N] [--once]` | read-only wait for required CI checks and configured review bots on `<sha>` (exit 0 `ready`, 2 `usage`, 3 `ci-failed`, 4 `head-moved`, 5 `waiting`, 6 `conflict`, 7 `closed`, 8 `ceiling`, 9 `query-failed`) |
 | `scripts/review.sh [--spec <spec path>] <base> <log>` | the reviewer chain; `--spec` reviews a batch spec (exit 0 landed, 1 exhausted, 2 hard error, 143 terminated) |
 | `scripts/gate-lock.sh [--name L] <owner> -- <cmd>` | run a gate holding one of `gate_slots` slots shared by every worktree of the repo (`~/.claude/gate-locks/<repo>`); stale slots (holder dead 90+ min) are reclaimed; exits with the command's code |
 | `scripts/red-on-base.py <base>` | prove a bug fix's (`fix` PR) regression test passes at HEAD and fails on the merge base with `<base>`, using `regression_test` from the main checkout's config (exit 0 reproduced, 1 no-test/fails-on-head/passes-on-base, 2 usage/dirty/not-a-repo, 3 inconclusive); no hook enforces it in this version |

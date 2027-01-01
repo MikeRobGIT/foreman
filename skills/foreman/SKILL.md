@@ -387,11 +387,12 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
 
     The rows stay `ready`.
 - **W4 Each report, as it arrives** (a report is a claim; re-read everything; a `SPEC READY` goes to W3.5, never here):
-  1. **Verify on the head SHA.** The latest run of every `required_ci` check on that SHA is green (list
-     check runs with pagination); every `review_bots` entry has reviewed that SHA (the config's definition,
-     else a review on that SHA that is not a quota, rate-limit or trial notice); read the inline threads,
-     review bodies and top-level comments posted since the report; `mergeStateStatus` is clean (re-read
-     `UNKNOWN` a few times, then move on and come back). Step 7's ceiling applies. Record it:
+  1. **Verify on the head SHA.** Run `python3 "$FOREMAN/pr-wait.py" <n> <sha> --once` (or without `--once` in the
+     background to wait; follow step 7's exit table — it anchors on when GitHub received `<sha>`, so starting late
+     still counts earlier bot comments on `<sha>`, and in `all` mode with neither `required_ci` nor branch protection
+     `--once` answers `waiting` until two consecutive polls ≥30 s apart see the same passing check set) and read the
+     inline threads, review bodies and top-level comments posted since the report (each bot's evidence URL, plus
+     `comment_url` when a bot check run also commented, is in the final JSON line). Record it:
      `set <batch> status=pr pr=<n>` at the batch's first report, and `set <batch> verified_sha=<sha>` once the
      SHA is verified.
   2. **Audit the diff** (`git diff --name-status` of the fetched head against its merge base): non-empty,
@@ -834,16 +835,24 @@ Read `.claude/foreman.config.md`, or the legacy `.claude/improve-next.config.md`
 - Flip the PR draft → ready (`gh pr ready <n>`) to trigger the remote bots (when CI is live).
 
 ### 7. WAIT for all bots + CI  ← hard requirement
-- Poll `gh pr view <n> --comments` and `gh pr checks <n>` until:
-  - **All `{{review_bots}}` have posted** (or, if discovering, the comment set has stabilized).
-  - **`{{required_ci}}` is green.**
+- Run `python3 "$FOREMAN/pr-wait.py" <n> <sha> [--interval 60] [--max-minutes N] [--once]` in the background on the pushed head `<sha>` (read-only; its exit wakes you, and the last stdout line is JSON `{verdict, pr, sha, checks, bots, waited_minutes, detail}` with each bot's evidence URL and any `comment_url`). Bot comments, `waited_minutes`, the 90-minute bot/missing-check ceilings, and the 3-hour queued ceiling anchor on when GitHub received `<sha>` (check suites, else check runs/statuses, else script start); a running check's 90-minute ceiling counts from when it started. Matching bot check runs on `<sha>` (latest per name, exact normalised name or prefix + non-alphanumeric, ignoring `skipped`/`neutral`) are `pending` if any is queued/running, `reviewed` if any succeeded, `failed` (waiting until ceiling) if any remain, else the review/comment rule. With neither `required_ci` nor readable branch protection (`all` mode; unreadable protection sets `checks.protection: "unreadable"` and warns that `ready` covers only reported checks), `ready` requires the same passing check set on two consecutive polls ≥30 s apart (failed reads clear the stored poll). Read every review and comment yourself once it wakes you. Record `<sha>`: step 12 merges that SHA, and a push after it means step 7 again.
+
+  | exit | verdict | what it means / next step |
+  |---|---|---|
+  | 0 | `ready` | every required check passed on `<sha>`, every `{{review_bots}}` entry reviewed `<sha>`, no conflict, head still `<sha>` — read every comment and go to step 8 |
+  | 2 | `usage` | bad arguments or not in a repo — fix the command and re-run |
+  | 3 | `ci-failed` | the latest run of a required check failed (reported at once) — handle it below |
+  | 4 | `head-moved` | PR head is no longer `<sha>` (after 60 s push-lag grace) — inspect the new head and re-run on it |
+  | 5 | `waiting` | `--max-minutes` or `--once` ended first (including `all`-mode 30 s settle or a `failed` bot check named in `detail`) — run it again (state persists on disk) |
+  | 6 | `conflict` | GitHub reports the PR conflicting — merge `origin/<default>`, re-run the gate, push, and re-wait |
+  | 7 | `closed` | PR was merged or closed — stop |
+  | 8 | `ceiling` | a bot (missing, notice or `failed` check) or missing check passed 90 min, a running check passed 90 min from start, or a check stayed queued 3 h — STOP and notify the human |
+  | 9 | `query-failed` | 5 consecutive failed `gh` reads — STOP and notify the human |
+
 - Red CI → fix → merge-tool "amend + re-push" → re-wait. Ignore known-environmental failures listed in the project rules.
   - **Classify a red before acting.** A flake or infrastructure failure (lost runner, network, quota) earns ONE re-run; an identical second failure is real, not flake. A failure in code the diff never touched means a stale base: check `git merge-base --is-ancestor origin/<default> HEAD` and merge the default branch in before changing any code.
   - **When your first fix doesn't turn it green,** find the root cause before a second one (`superpowers:systematic-debugging` if available).
 - **Optional E2E (`{{e2e}}`):** if the project marks E2E non-gating / opt-in, don't block on it — read it for signal, investigate *persistent* reds via the report artifact.
-- **Ceiling:** if a required bot never posts, or CI stays pending, after ~90 minutes counted from when the check starts (a check still queued after 3 hours means CI is down) (or a fixed poll cap), STOP and notify the human instead of polling forever — a missing bot (outage, app removed, misconfig) must not hang the pass.
-- **Poll hygiene:** a settle-loop that exits on "0 pending" must FIRST confirm the `gh pr checks` output is non-empty (e.g. it contains a known job name) before counting — `gh pr checks` intermittently returns empty output that a bare pending-counter misreads as "settled" while jobs are still running.
-- **Record the head SHA** that the green `{{required_ci}}` checks and every `{{review_bots}}` review ran on; step 12 merges exactly that SHA, and a push after it means step 7 again.
 
 ### 8. Address comments — invoke `/foreman:pr-address-comments`
 - Carry its guardrails: (a) **grep-verify** every bot-cited "convention" against the actual file before complying — cite the rule file:line when declining (bots fabricate rules); (b) **diminishing-returns gate** (round ≥3 + severity downshift + no open real defect + CI green → recommend merge, stop iterating).
