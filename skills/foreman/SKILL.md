@@ -166,8 +166,9 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
     `(` or `)` in single quotes (`'owned=app/home/[account]/page.tsx'`): an unquoted `[…]` fails under zsh and
     `(` is shell syntax in any shell. Free text (Minor findings, open questions, a park note) goes in a scratch
     file passed to `note`. A refused call (exit 1) names the problem: fix the
-    command and run it again, and never drop a state change. `batches.py show <batch>` prints the record with
-    its live task ids and its remaining spec-phase time.
+    command and run it again, and never drop a state change. `batches.py next` prints the next step for each
+    unfinished batch; `batches.py reconcile` syncs `released` and `pr` batches against GitHub;
+    `batches.py show <batch>` prints the record with its live task ids and remaining time.
     - Before launching, load the deferred tools with ToolSearch `select:TaskStop,Monitor`.
     - At launch, for each batch: `set <batch> status=spec rows=<id,…> owned=<file,…>`, then
       `task <batch> add worker fw-<batch>` and `stamp <batch> sent`, then start its timer (W3.5's clock) and
@@ -258,9 +259,9 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
        Blocking question parks the batch even when it lies outside the batch's rows.
      - **Never edit a worker's spec**, not even a typo: the hooks refuse a release at any SHA but the reviewed
        one. Minor findings go in the release message.
-  4. **Reviewer failures.** A read-only reviewer that fails, or isn't back in 20 minutes, is re-dispatched once;
-     TaskStop the superseded one by its recorded id, `task <batch> done <id>`, record the re-dispatch with
-     `task <batch> add reviewer <agent id>`, and ignore any late verdict from it. A round that still produces no
+  4. **Reviewer failures.** A read-only reviewer that fails, or isn't back in 20 minutes, is re-dispatched once
+     (in step 2c, once per parallel reviewer); TaskStop the superseded one by its recorded id, `task <batch> done <id>`, record the re-dispatch with
+     `task <batch> add reviewer <agent id> replaces=<old id>`, and ignore any late verdict from it. A round that still produces no
      verdict doesn't count, and a second such round parks the batch ("review could not run"). At the subagent
      concurrency limit ("Concurrent subagent limit reached"), queue the dispatch for the next wake: that is not
      a failure.
@@ -300,9 +301,9 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
        `sleep <parallel_worker_timeout × 60>` per comment round. Record each with `task <batch> add timer <id>`.
        Stop a superseded timer at `SPEC READY` and on every re-arm: TaskStop it by its id, then
        `task <batch> done <id>`.
-     - **On every wake**, recompute every bound for every batch from `batches.py show` and act on the exceeded
-       ones. Then re-arm a timer for each working batch, running reviewer and comment round whose timer has
-       ended. A stray wake is harmless.
+     - **On every wake**, run `python3 $FOREMAN/batches.py next` and act on each line it prints. Then re-arm a
+       timer for each working batch, running reviewer and comment round whose timer has ended. A stray wake is
+       harmless.
      - **Session caps.** Where background commands are capped (`-p`, SDK and cloud sessions: 30 minutes by
        default, 2 hours at most), every timer is `sleep min(remaining, cap − 60)`; re-arming covers the rest.
        Never use `timeout` (macOS lacks it). A chain killed at the cap counts as exhausted.
@@ -393,7 +394,7 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
      `--once` answers `waiting` until two consecutive polls ≥30 s apart see the same passing check set) and read the
      inline threads, review bodies and top-level comments posted since the report (each bot's evidence URL, plus
      `comment_url` when a bot check run also commented, is in the final JSON line). Record it:
-     `set <batch> status=pr pr=<n>` at the batch's first report, and `set <batch> verified_sha=<sha>` once the
+     `set <batch> status=pr pr=<n>` at each of the batch's reports, and `set <batch> verified_sha=<sha>` once the
      SHA is verified.
   2. **Audit the diff** (`git diff --name-status` of the fetched head against its merge base): non-empty,
      only owned files plus what the report lists (tests, `parallel_shared_files`), no unexplained deletion.
@@ -449,7 +450,7 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
      it on main (the control must differ) and then on the merge. The merge is blocked until the check passes. If a path cannot be driven (a control stays disabled, an action could reach a
      real external platform), leave the PR open, say what was and was not verified, and ask the human.
   4. **Findings** (a real Critical/Important finding, a red or missing check, a failed audit or browser
-     check) go back to the worker (`SendMessage`, and `bump <batch> pr_rounds` for each send; if it cannot be
+     check) go back to the worker (`SendMessage`, and `bump <batch> pr_rounds sha=<head>` for each send; if it cannot be
      resumed, run `python3 $FOREMAN/hooks.py stopping <batch>` before any TaskStop of it by its recorded id,
      then `python3 $FOREMAN/batches.py task <batch> done <old id>`, remove its worktree, and launch a new worker on the branch, named `fw-<batch>-2` (then `-3`, …) and recorded
      with `task <batch> add worker <name>`, whose prompt again starts `foreman-worker: <batch>`), then W4.1 again.
@@ -457,7 +458,7 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
      begins `foreman-worker: <batch>`, without ` spec-phase` because the spec is already released, names the
      spec path and the release message's Minor findings, and carries W3's copies of the Worker contract and
      Worker spec phase, and its first step is `git switch <local branch>` (the branch the spec phase made).
-     - **Cap the fix loop.** Rounds 1-3 go back to the same worker. Rounds 4-5 go to a fresh worker (`fw-<batch>-2`, then `-3`) with the consolidated scope in one prompt: the original brief, every later finding, the previous worker's report and the branch, because a long resumed thread starts to drop directives. Round 6 stops: leave the PR open, say in the run report which findings are still unresolved, and carry on with the rest of the wave. `batches.py` already counts the rounds (`bump <batch> pr_rounds`); it needs no new state.
+     - **Cap the fix loop.** Rounds 1-3 go back to the same worker. Rounds 4-5 go to a fresh worker (`fw-<batch>-2`, then `-3`) with the consolidated scope in one prompt: the original brief, every later finding, the previous worker's report and the branch, because a long resumed thread starts to drop directives. Round 6 stops without a send: `bump <batch> pr_rounds sha=<head>` at 5 records the stop and says to leave the PR open; say in the run report which findings are still unresolved, and carry on with the rest of the wave.
   5. **Approve.** Manual mode: present the ready PRs with their evidence, head SHAs and, for spec-phase batches, their deviations with W4.2b's rulings, and stop; the human
      approves a PR at a SHA. This stop is a pause, not the run's end: don't run `run-end` here.
   6. **Merge.** Spec-phase batches merge only at a SHA with a clean W4.2b verdict. Reply to and resolve every thread (step 8's triage), post the merge summary, check the PR's
@@ -468,10 +469,13 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
      `python3 $FOREMAN/hooks.py stopping <batch>`, TaskStop every live `worker` task of the batch (`fw-<batch>`,
      `fw-<batch>-<k>`) by its id, and `task <batch> done <id>` (a finished worker teammate holds a terminal like
      a reviewer does; a TaskStop error for a task that already ended is ignored, and the task is still marked done). Then remove the worktree and the remote branch.
-  7. **After every merge** run `post_merge_check` (under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`, like every gate) on the updated main and confirm it ran tasks (a
-     change-scoped command such as `--affected` runs nothing on the default branch). Red: stop merging and
-     report; a fix or revert goes through a PR.
-- **W5 End of wave.** Pull main; run `{{gate}}` and `post_merge_check`, each under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`; red: stop. Then ONE bookkeeping PR,
+  7. **After every merge** run `python3 $FOREMAN/batches.py reconcile <batch>` (records `merged`), run
+     `post_merge_check` (under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`, like every gate) on the updated main and confirm it ran tasks (a
+     change-scoped command such as `--affected` runs nothing on the default branch). When it passes, record
+     `python3 $FOREMAN/batches.py stamp <batch> checked` (it defaults to `{{gate}}`; skip it when neither is configured). Red: stop merging and
+     report; a fix or revert goes through a PR. Then run `python3 $FOREMAN/batches.py next` for the remaining
+     batches.
+- **W5 End of wave.** Run `python3 $FOREMAN/batches.py next`: W5 may start when every batch of this wave is `bookkeep`, `done`, a `stop` leaving a PR open for the human (W4.2b, W4.4), a PR left open after an undrivable W4.3 surface check, or a W6-stuck `released` batch. Pull main; run `{{gate}}` and `post_merge_check`, each under `$FOREMAN/gate-lock.sh orchestrator -- '<cmd>'`; red: stop. Then ONE bookkeeping PR,
   the only PR that edits the backlog, the rules files and generated files, built in an isolated worktree (another
   session may be editing the main checkout; never `git add -A` there). When its diff has paths that aren't exempt
   (anything beyond the backlog, the rules files and `gate_exempt`), run `{{worktree_setup}}` in that worktree and
@@ -483,8 +487,11 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
   (fixing the exact sentences they quote) and NEW ROWS; turn each RETRO into a `feedback_*` memory (and a
   rules note when the lesson is general); run `graphify update .` if the repo uses it; include any diff the
   gate left behind. It goes through the same checks: fix real contradictions, and after one round defer
-  docs nits (a Critical/Important finding still blocks). Then run `python3 $FOREMAN/hooks.py forget <batch>` for each
-  of this wave's batches (it drops the hooks' records, never the batch state the report table reads).
+  docs nits (a Critical/Important finding still blocks). Once the bookkeeping PR is open, run
+  `python3 $FOREMAN/batches.py stamp <batch> booked` for each `merged`, `closed` or `parked` batch of this
+  wave and `python3 $FOREMAN/hooks.py forget <batch>` for each of this wave's batches (`forget` drops the
+  hooks' records, never the batch state the report table reads). List the batches left open (W4.2b, W4.3,
+  W4.4, W6) in the run report.
   - **Parked batches.** Write one report per parked batch,
     `{"pr": 0, "append": [{"id": <row>, "note": "spec parked (<reason>): <spec path> — <open findings or question>"}]}`,
     and feed it to `bookkeeping_tool` with the others. `<reason>` is the park reason as the tables spell it
@@ -494,6 +501,10 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
     bookkeeping PR also commits each copied spec from `foreman/parked/<batch>/` into `{{design_spec_dir}}`, with
     a `Status: parked — <reason>` line under its title. Then delete the batch's local branch and
     `foreman/parked/<batch>/`.
+  - **Closed batches** (PR closed without merging). Its rows must stay `ready`, never `done (#N)`. Before
+    feeding a closed batch's report to `bookkeeping_tool`, drop its `done` entries and replace them with
+    `append` notes (`{"pr": <n>, "append": [{"id": <row>, "note": "PR #<n> closed without merging — <why>"}]}`),
+    which leave each row `ready` (keeping any still-relevant `new_rows` or `rule_notes`).
 - **W6 Next wave or stop.** The next wave may start once main is green after W5, while the bookkeeping PR is
   still in review, if: its pool excludes every row that PR files or closes, each worker's briefing carries that
   PR's rule notes inline (the rules text is not on main yet), and the next bookkeeping PR is opened only after
@@ -508,7 +519,8 @@ W1-W6 to keep them apart from steps 0-12; W6's stop conditions replace the auton
   waves' pools (W2's parked-row rule covers later invocations). When the run stops, run
   `python3 $FOREMAN/hooks.py run-end` last, and only after every worker has reported or been stopped (`stopping`,
   then TaskStop): ending the run while a background worker still runs turns off the run-only hooks that guard it.
-  - **Run report.** At the stop, run `python3 $FOREMAN/batches.py table report` and paste its whole output as text
+  - **Run report.** At the stop, run `python3 $FOREMAN/batches.py reconcile` first (so merged and closed PRs are
+    recorded), then run `python3 $FOREMAN/batches.py table report` and paste its whole output as text
     in the final report as the spec-phase table: one row per batch with the spec wall-clock, the rounds, the reviewer that
     landed (or the fall-through, or "no cross-model review"), the degraded flag, the reviewer model, the status
     and park reason, and the review rounds after the PR opened. The last column is the measure: follow-up rounds

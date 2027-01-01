@@ -32,8 +32,8 @@ SHA = re.compile(r'^[0-9a-f]{7,40}$')
 CONTROL = ('run-end', 'release', 'stopping', 'forget')
 CONTROL_TEXT = re.compile(r'hooks\.py\S*\s+(run-end|release|stopping|forget)\b')
 RUN_END = re.compile(r'hooks\.py["\']?\s+run-end')   # posttool's pre-filter: one regex per Bash call
-BATCH_VERBS = ('set', 'note', 'bump', 'stamp', 'task', 'add-round', 'show', 'table', '--session')
-BATCH_TEXT = re.compile(r'batches\.py\S*\s+(set|note|bump|stamp|task|add-round|show|table|--session)\b')
+BATCH_VERBS = ('set', 'note', 'bump', 'stamp', 'task', 'add-round', 'show', 'next', 'reconcile', 'table', '--session')
+BATCH_TEXT = re.compile(r'batches\.py\S*\s+(set|note|bump|stamp|task|add-round|show|next|reconcile|table|--session)\b')
 EDIT_TOOLS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
 BACKLOG_DEFAULT = '.claude/improvement-backlog.md'
 RULES_DEFAULT = '.claude/rules/*.md'
@@ -395,13 +395,19 @@ def session_start(h):
             f.write(('\n' if text and not text.endswith('\n') else '') + f'export FOREMAN_SESSION={sid}\n')
     if h.inp.get('source') == 'compact':   # a long wave compacts away the skill's steps: say where they are
         repo = repo_at(h.cwd)
-        m = marker(repo, h.run_sid(repo)) if repo else None
+        run_sid = h.run_sid(repo) if repo else None
+        m = marker(repo, run_sid) if repo else None
         if m:
+            exported = bool(path and BATCH.match(sid))
+            env_sid = os.environ.get('FOREMAN_SESSION')
+            env_canon = batches.canonical(repo.dirs, env_sid) if env_sid and BATCH.match(env_sid) else None
+            suffix = '' if exported or env_canon == run_sid else f' --session {run_sid}'
             print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext':
                   f"foreman: this session is in a run (`/foreman {m[1].get('args') or ''}`) and its context was just compacted. "
                   'Before the next step, re-read the foreman skill: the Steps for a serial pass, and for `parallel` the '
-                  f'Orchestrator W-steps. Batch state is on disk, not in your context: `python3 {HERE}/batches.py show` '
-                  'lists every batch with its status, tasks and remaining time.'}}))
+                  f'Orchestrator W-steps. Batch state is on disk, not in your context: `python3 {HERE}/batches.py next{suffix}` '
+                  f'prints the next step for each unfinished batch, and `python3 {HERE}/batches.py show{suffix}` lists every '
+                  'batch with its status, tasks and remaining time.'}}))
 
 
 HANDLERS['run-start'] = run_start
@@ -1478,7 +1484,7 @@ def script_args_ok(name, args, repo, h, cwd):
         return len(args) == 3 and plain(args[0]) and args[1] == '--' and args[2] in gate_args(repo)
     if name == 'batches.py':   # the orchestrator's state writes: a known command, every argument one plain word
         return (not h.agent and bool(args) and args[0] in BATCH_VERBS
-                and all(plain(a) or a in ('--json', '--session') for a in args))
+                and all(plain(a) or a in ('--json', '--session', '--all') for a in args))
     if name == 'backlog.py':   # the picker, read-only: `ready <repo> [--tag x] [--no-high] [--done ids] [--limit n] [--json]`
         if len(args) < 2 or args[0] != 'ready' or not plain(args[1]):
             return False

@@ -872,8 +872,8 @@ parked (`reason=comment-failed`)
 `Monitor` until-loop (`until [ ! -e <log>.pid ]; do sleep 2; done`, 30 s timeout)
 same loop as a `run_in_background` Bash call
 `set <batch> status=parked reason=<reason>`
-`set <batch> status=pr pr=<n>` at the batch's first report
-`bump <batch> pr_rounds` for each send
+`set <batch> status=pr pr=<n>` at each of the batch's reports
+`bump <batch> pr_rounds sha=<head>` for each send
 named `fw-<batch>-2` (then `-3`, …)
 unnamed, recorded with `task <batch> add reviewer <agent id>`
 **An environment failure** (`fork failed`, `Device not configured`) gets one more try first

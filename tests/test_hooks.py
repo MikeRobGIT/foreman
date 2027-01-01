@@ -3094,7 +3094,9 @@ class BatchStateWorkerTest(BatchStateCase):
     def test_a_worker_never_runs_batches_py(self):
         script = os.path.join(SCRIPTS, 'batches.py')
         for command in (f'python3 {script} set {self.b1} status=passed reviewed_sha={self.SHA}',
-                        f'python3 {script} --session S1 show', f"bash -c 'python3 {script} table report'"):
+                        f'python3 {script} --session S1 show', f"bash -c 'python3 {script} table report'",
+                        f'python3 {script} next', f'python3 {script} next {self.b1}',
+                        f'python3 {script} reconcile', f'python3 {script} reconcile --all --dry-run'):
             self.assertIn('only the orchestrator writes batch state', self.bash(command, agent='a1') or '', command)
         self.assertIsNone(self.bash(f"cat <<'EOF' > notes.md\npython3 {script} set x status=spec\nEOF", agent='a1'))
         self.assertIsNone(self.bash(f'echo "run batches.py show later"', agent='a1'))
@@ -3113,9 +3115,21 @@ class BatchStateWorkerTest(BatchStateCase):
         script = os.path.join(SCRIPTS, 'batches.py')
         for command in (f'python3 {script} set {self.b1} status=spec rows=IB-1,IB-2 owned=app.py',
                         f'python3 {script} show --json --session S1', f'python3 {script} table checkpoint {self.wave}',
-                        f'python3 {script} note {self.b1} minors /tmp/m.txt', f'{script} task {self.b1} add timer b1'):
+                        f'python3 {script} note {self.b1} minors /tmp/m.txt', f'{script} task {self.b1} add timer b1',
+                        f'python3 {script} next', f'python3 {script} next {self.b1}',
+                        f'python3 {script} next --session S1', f'python3 {script} show --session S1',
+                        f'python3 {script} bump {self.b1} pr_rounds sha={self.SHA}',
+                        f'python3 {script} bump {self.b1} pr_rounds sha={self.SHA} --session S1',
+                        f'python3 {script} stamp {self.b1} booked --session S1',
+                        f'python3 {script} table checkpoint {self.wave} --session S1',
+                        f'python3 {script} reconcile', f'python3 {script} reconcile {self.b1}',
+                        f'python3 {script} reconcile {self.b1} --session S1',
+                        f'python3 {script} reconcile --all --dry-run'):
             self.assertTrue(allowed(command), command)
-        for command in (f'python3 {script} set {self.b1} status=spec', ):
+        for command in (f'python3 {script} set {self.b1} status=spec', f'python3 {script} next',
+                        f'python3 {script} bump {self.b1} pr_rounds sha={self.SHA}',
+                        f'python3 {script} next --session S1', f'python3 {script} stamp {self.b1} booked --session S1',
+                        f'python3 {script} reconcile --all'):
             self.assertFalse(allowed(command, agent='a1'), command)
         for command in (f"python3 {script} note {self.b1} minors 'a;b'", f'python3 {script} set x rows=$X',
                         f'python3 {script} rm x', f'python3 {script} set x status=spec --force', f'python3 {script}'):
@@ -3169,21 +3183,53 @@ class SessionStartTest(Case):
         self.start()
         self.assertEqual(sorted(os.listdir(self.fx.tmp)), before)
 
-    def compact(self, sid='S1', source='compact'):
+    def compact(self, sid='S1', source='compact', **env):
         p = subprocess.run([sys.executable, HOOKS, 'session-start'], input=json.dumps(
             {'hook_event_name': 'SessionStart', 'session_id': sid, 'cwd': self.fx.work, 'source': source}),
-            capture_output=True, text=True, env=self.fx.env, cwd=self.fx.work)
+            capture_output=True, text=True, env=dict(self.fx.env, **env), cwd=self.fx.work)
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)['hookSpecificOutput'] if p.stdout.strip() else None
 
     def test_a_compaction_in_a_live_run_reminds_the_session_where_the_rules_are(self):
         self.fx.start_run(prompt='/foreman parallel 2 --auto-merge')
+        # Without FOREMAN_SESSION (or CLAUDE_ENV_FILE), even the default session carries --session S1
         out = self.compact()
         self.assertEqual(out['hookEventName'], 'SessionStart')
         ctx = out['additionalContext']
         self.assertIn('/foreman parallel 2 --auto-merge', ctx)
         self.assertIn('re-read the foreman skill', ctx)
-        self.assertIn(f'python3 {SCRIPTS}/batches.py show', ctx)
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next --session S1`', ctx)
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py show --session S1`', ctx)
+        # With FOREMAN_SESSION=S1 (or CLAUDE_ENV_FILE exporting it), --session is left out
+        out_env = self.compact(FOREMAN_SESSION='S1')
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next`', out_env['additionalContext'])
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py show`', out_env['additionalContext'])
+        self.assertNotIn('--session', out_env['additionalContext'])
+        env_file = os.path.join(self.fx.tmp, 'compact-env.sh')
+        out_file = self.compact(CLAUDE_ENV_FILE=env_file)
+        self.assertNotIn('--session', out_file['additionalContext'])
+
+    def test_a_compaction_in_a_non_default_run_includes_session_flag(self):
+        self.fx.start_run(sid='S1', prompt='/foreman parallel 2')
+        time.sleep(0.01)
+        self.fx.start_run(sid='S2', prompt='/foreman parallel 2')
+        for sid in ('S1', 'S2'):
+            out = self.compact(sid=sid)
+            ctx = out['additionalContext']
+            self.assertIn(f'`python3 {SCRIPTS}/batches.py next --session {sid}`', ctx)
+            self.assertIn(f'`python3 {SCRIPTS}/batches.py show --session {sid}`', ctx)
+            for cmd in (f'python3 {SCRIPTS}/batches.py next --session {sid}',
+                        f'python3 {SCRIPTS}/batches.py show --session {sid}'):
+                perm, _ = self.fx.hook('permission', self.fx.payload('Bash', {'command': cmd}, sid=sid,
+                                                                     event='PermissionRequest'))
+                self.assertIsNotNone(perm, cmd)
+        # With FOREMAN_SESSION set to the session (even non-default S1), --session is omitted
+        out_s1_env = self.compact(sid='S1', FOREMAN_SESSION='S1')
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next`', out_s1_env['additionalContext'])
+        self.assertNotIn('--session', out_s1_env['additionalContext'])
+        # With FOREMAN_SESSION set to a different session, --session is kept
+        out_s2_wrong = self.compact(sid='S2', FOREMAN_SESSION='S1')
+        self.assertIn(f'`python3 {SCRIPTS}/batches.py next --session S2`', out_s2_wrong['additionalContext'])
 
     def test_a_compaction_with_no_run_says_nothing(self):
         self.assertIsNone(self.compact())
@@ -3282,6 +3328,15 @@ class BatchStateCheckpointTest(BatchStateCase):
         self.assertIsNone(self.ask())                                   # a batch of the wave is still in review
         self.batches('set', self.b2, 'status=parked', 'reason=no-pass')
         self.assertIsNotNone(self.ask())
+
+    def test_merged_and_closed_count_as_finished_at_checkpoint(self):
+        self.passed(self.b1)
+        self.batches('set', self.b2, 'status=merged', 'pr=713')
+        self.assertIn(f'table checkpoint {self.wave}', self.ask() or '')
+        self.batches('set', self.b2, 'status=closed', 'pr=714')
+        self.assertIn(f'table checkpoint {self.wave}', self.ask() or '')
+        self.batches('set', self.b1, 'status=merged', 'pr=712')
+        self.assertIsNone(self.ask())                                   # all finished: no checkpoint gate
 
     def test_two_waves_at_the_checkpoint_need_both_tables(self):
         w2 = name_at(self.t0 + 600, 'w2a')
@@ -3793,6 +3848,15 @@ class BatchStateReleaseTest(BatchStateCase):
                          {'batch': self.b1, 'spec': True, 'briefed': True, 'time': time.time()})
         self.assertIn(f'record the batch with `python3 {SCRIPTS}/batches.py set {self.b1}', self.release(self.b1))
         self.assertFalse(self.released(self.b1))
+
+    def test_release_refuses_merged_and_closed_batches(self):
+        self.run_marker('parallel 2 --auto-merge')
+        self.batches('set', self.b1, 'status=merged', 'pr=713')
+        self.batches('set', self.b2, 'status=closed', 'pr=714')
+        self.assertIn('release only a passed batch', self.release(self.b1) or '')
+        self.assertIn('release only a passed batch', self.release(self.b2) or '')
+        self.assertFalse(self.released(self.b1))
+        self.assertFalse(self.released(self.b2))
 
 
 class BatchStateTaskStopTest(BatchStateCase):

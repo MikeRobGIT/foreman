@@ -73,6 +73,7 @@ export function batchStatus(b) {
   if (b.status === 'review') return `review r${done + 1}`
   if (b.status === 'passed') return `passed r${done}`
   if (b.status === 'pr') return `PR #${b.pr}`
+  if (b.status === 'merged' || b.status === 'closed') return `PR #${b.pr} ${b.status}`
   return b.status || 'spec'
 }
 
@@ -95,7 +96,8 @@ export function batchSummary(list) {
   const green = list.filter((r) => r.kind === 'pr' && r.ci === '✓' && r.merge === 'clean').length
   const parts = [`${list.length} batch${list.length === 1 ? '' : 'es'}`]
   for (const [count, label] of [[n('spec'), 'spec'], [n('review'), 'in review'], [n('passed'), 'passed'],
-    [n('released'), 'released'], [n('pr'), n('pr') === 1 ? 'PR' : 'PRs'], [n('parked'), 'parked'], [green, 'green']]) {
+    [n('released'), 'released'], [n('pr'), n('pr') === 1 ? 'PR' : 'PRs'], [n('merged'), 'merged'],
+    [n('closed'), 'closed'], [n('parked'), 'parked'], [green, 'green']]) {
     if (count) parts.push(`${count} ${label}`)
   }
   return parts.join(' · ')
@@ -152,12 +154,12 @@ export async function collect($) {
   }
   if (Array.isArray(list) && list.length) {
     const prs = {}
-    for (const b of list.filter((x) => x.pr)) {
+    for (const b of list.filter((x) => x.status === 'pr' && x.pr)) {
       prs[b.pr] = JSON.parse(await sh($, ['gh', 'pr', 'view', String(b.pr), '--json', 'number,state,headRefOid,mergeStateStatus,statusCheckRollup'], main))
     }
     const numbers = Object.keys(prs).map(Number)
     const extra = numbers.length ? await threads($, main, numbers) : {}
-    return { kind: 'batches', rows: list.map((b) => batchRow(b, b.pr ? prs[b.pr] : null, b.pr ? extra[b.pr] : null, required, bots)) }
+    return { kind: 'batches', rows: list.map((b) => batchRow(b, b.status === 'pr' && b.pr ? prs[b.pr] : null, b.status === 'pr' && b.pr ? extra[b.pr] : null, required, bots)) }
   }
   const workers = []
   for (const w of wts.filter((x) => x.path.startsWith(`${main}/.claude/worktrees/`))) {
